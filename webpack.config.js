@@ -25,6 +25,8 @@ module.exports = {
       "azure-devops-extension-sdk": path.resolve(__dirname, "node_modules/azure-devops-extension-sdk/SDK.js"),
       // Use Monaco's published entry so monaco-yaml's legacy worker manager receives its worker API
       // compatibility wrapper; the webpack plugin injects the worker configuration below.
+      // Keep monaco-editor pinned to 0.54.0: newer releases removed that wrapper and break the YAML
+      // worker with "Missing requestHandler or method" errors until monaco-yaml supports the new API.
       "monaco-editor$": path.resolve(__dirname, "node_modules/monaco-editor/esm/vs/editor/editor.main.js"),
       "monaco-editor/esm/vs/editor/editor.worker.js$": path.resolve(
         __dirname,
