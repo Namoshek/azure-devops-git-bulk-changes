@@ -340,6 +340,18 @@ const collectYamlCommentOffsets = (text: string): number[] => {
   return offsets;
 };
 
+function extractYamlComment(text: string, start: number, end: number): string {
+  const offset = collectYamlCommentOffsets(text).find((candidate) => candidate >= start && candidate < end);
+  if (offset === undefined) {
+    return "";
+  }
+  return stripTrailingCarriageReturn(text.slice(offset, lineEndIndex(text, offset)));
+}
+
+function yamlCommentOffsetsInSpan(text: string, start: number, end: number): number[] {
+  return collectYamlCommentOffsets(text).filter((offset) => offset >= start && offset < end);
+}
+
 function spanContainsYamlComment(text: string, start: number, end: number): boolean {
   return collectYamlCommentOffsets(text).some((offset) => offset >= start && offset < end);
 }
@@ -463,7 +475,15 @@ function detectYamlIndentUnit(text: string, root: Node): string {
     if (!/^ +$/.test(childPrefix)) {
       return;
     }
-    const delta = childOffset - childLineStart - (parentOffset - parentLineStart);
+    const parentColumn =
+      parentOffset -
+      parentLineStart -
+      (parentLineStart === 0 && text.startsWith("\uFEFF") ? 1 : 0);
+    const childColumn =
+      childOffset -
+      childLineStart -
+      (childLineStart === 0 && text.startsWith("\uFEFF") ? 1 : 0);
+    const delta = childColumn - parentColumn;
     if (delta > 0 && delta <= 16) {
       indentUnit = " ".repeat(delta);
     }
@@ -590,6 +610,30 @@ function renderYamlSeqItemLines(
   return [`${prefix}${renderYamlInline(value)}`];
 }
 
+function renderYamlBlockValueLines(
+  value: unknown,
+  indent: string,
+  indentUnit: string,
+): string[] | null {
+  if (isNonEmptyPlainObject(value)) {
+    const lines: string[] = [];
+    for (const key of orderedJsonPropertyNames(value)) {
+      lines.push(
+        ...renderYamlMapEntryLines(key, value[key], indent, indent, indentUnit),
+      );
+    }
+    return lines;
+  }
+  if (Array.isArray(value) && value.length > 0) {
+    const lines: string[] = [];
+    for (const item of value) {
+      lines.push(...renderYamlSeqItemLines(item, indent, indentUnit));
+    }
+    return lines;
+  }
+  return null;
+}
+
 function renderYamlInline(value: unknown, options: { style?: string; flow?: boolean } = {}): string {
   if (options.flow) {
     return stringifyJsonCompact(value);
@@ -620,7 +664,8 @@ function setYamlNullPairValue(
   map: YAMLMap,
   pair: Pair<unknown, unknown>,
   value: unknown,
-  eolFallback?: string | null,
+  eolFallback: string | null | undefined,
+  indentUnit: string,
 ): string {
   const key = pair.key as Node;
   assertEditableNode(key);
@@ -633,11 +678,22 @@ function setYamlNullPairValue(
   const questionIndex = keyPrefix.lastIndexOf("?");
   const beforeQuestion = questionIndex === -1 ? keyPrefix : keyPrefix.slice(0, questionIndex);
   const colonIndent = beforeQuestion.replace(/[^\s]/g, " ");
-  const rendered = renderYamlInline(value);
   const eol = resolveEol(text, eolFallback);
   const keyLineEnd = lineEndIndex(text, keyRange[1]);
   const lineEndWithNewline = lineEndIncludingNewline(text, keyRange[1]);
   const hasNewline = lineEndWithNewline > keyLineEnd;
+  const blockLines = renderYamlBlockValueLines(
+    value,
+    `${colonIndent}${indentUnit}`,
+    indentUnit,
+  );
+  if (blockLines) {
+    if (hasNewline) {
+      return `${text.slice(0, lineEndWithNewline)}${colonIndent}:${eol}${blockLines.join(eol)}${eol}${text.slice(lineEndWithNewline)}`;
+    }
+    return `${text}${eol}${colonIndent}:${eol}${blockLines.join(eol)}`;
+  }
+  const rendered = renderYamlInline(value);
   const colonLine = `${colonIndent}: ${rendered}`;
   if (hasNewline) {
     return `${text.slice(0, lineEndWithNewline)}${colonLine}${eol}${text.slice(lineEndWithNewline)}`;
@@ -825,6 +881,167 @@ function resolveEol(text: string, fallback?: string | null): string {
   return detectEol(text);
 }
 
+function replaceYamlScalarWithBlockValue(
+  text: string,
+  resolution: YamlResolution,
+  value: unknown,
+  eolFallback: string | null | undefined,
+): string | null {
+  const node = resolution.node;
+  if (!(node instanceof Scalar)) {
+    return null;
+  }
+  const range = rangeOf(node);
+  const eol = resolveEol(text, eolFallback);
+  const indentUnit = detectYamlIndentUnit(text, resolution.root);
+
+  if (!resolution.parent) {
+    const lines = renderYamlBlockValueLines(value, "", indentUnit);
+    if (!lines) {
+      return null;
+    }
+    const rootLineEnd = lineEndIndex(text, range[0]);
+    const rootLineEndWithNewline = lineEndIncludingNewline(text, range[0]);
+    const hadEol = rootLineEndWithNewline > rootLineEnd;
+    const comment = extractYamlComment(text, range[1], rootLineEnd);
+    if (comment) {
+      const replacement = `${comment}${eol}${lines.join(eol)}`;
+      return `${text.slice(0, range[0])}${replacement}${hadEol ? eol : ""}${text.slice(rootLineEndWithNewline)}`;
+    }
+    const oldText = text.slice(range[0], range[1]);
+    const trailingEol = oldText.endsWith("\r\n")
+      ? "\r\n"
+      : oldText.endsWith("\n")
+        ? "\n"
+        : "";
+    return `${text.slice(0, range[0])}${lines.join(eol)}${trailingEol}${text.slice(range[1])}`;
+  }
+
+  if (resolution.parent instanceof YAMLMap) {
+    if (resolution.parent.flow === true) {
+      return null;
+    }
+    const pair = resolution.parentPair;
+    const key = pair?.key;
+    if (!pair || !(key instanceof Scalar)) {
+      return null;
+    }
+    const keyRange = rangeOf(key);
+    const keyLineStart = lineStartIndex(text, keyRange[0]);
+    const keyPrefix = text.slice(keyLineStart, keyRange[0]);
+    if (/^[ \t]*(?:-[ \t]+)*\?[ \t]*$/.test(keyPrefix)) {
+      const colon = findExplicitValueColon(text, key, node);
+      const colonLineStart = lineStartIndex(text, colon);
+      const beforeColon = text.slice(colonLineStart, colon);
+      if (!isWhitespaceOnly(beforeColon)) {
+        return null;
+      }
+      const blockLines = renderYamlBlockValueLines(
+        value,
+        `${beforeColon}${indentUnit}`,
+        indentUnit,
+      );
+      if (!blockLines) {
+        return null;
+      }
+      const spanStart = colonLineStart;
+      const spanEnd = Math.max(range[2], lineEndIncludingNewline(text, colon));
+      const commentOffsets = yamlCommentOffsetsInSpan(text, spanStart, spanEnd);
+      const allowedCommentLines = new Set([
+        colonLineStart,
+        lineStartIndex(text, range[0]),
+      ]);
+      if (
+        commentOffsets.length > 1 ||
+        commentOffsets.some(
+          (offset) => !allowedCommentLines.has(lineStartIndex(text, offset)),
+        )
+      ) {
+        throw new JsonPatchUnsupportedError(
+          "Cannot replace this YAML scalar because the affected range contains a YAML comment.",
+        );
+      }
+      const comment =
+        commentOffsets.length === 0
+          ? ""
+          : stripTrailingCarriageReturn(
+              text.slice(commentOffsets[0], lineEndIndex(text, commentOffsets[0])),
+            );
+      const hadEol = text.slice(spanStart, spanEnd).endsWith("\n");
+      const colonLine = `${beforeColon}:${comment ? ` ${comment}` : ""}`;
+      return `${text.slice(0, spanStart)}${colonLine}${eol}${blockLines.join(eol)}${hadEol ? eol : ""}${text.slice(spanEnd)}`;
+    }
+    const keySource = text.slice(keyRange[0], keyRange[1]);
+    const keyColumn = keyPrefix.replace(/^\uFEFF/, "").length;
+    const childIndent = `${" ".repeat(keyColumn)}${indentUnit}`;
+    const blockLines = renderYamlBlockValueLines(value, childIndent, indentUnit);
+    if (!blockLines) {
+      return null;
+    }
+    const spanStart = keyLineStart;
+    const spanEnd = Math.max(range[2], lineEndIncludingNewline(text, keyRange[1]));
+    const commentOffsets = yamlCommentOffsetsInSpan(text, spanStart, spanEnd);
+    const allowedCommentLines = new Set([
+      keyLineStart,
+      lineStartIndex(text, range[0]),
+    ]);
+    if (
+      commentOffsets.length > 1 ||
+      commentOffsets.some(
+        (offset) => !allowedCommentLines.has(lineStartIndex(text, offset)),
+      )
+    ) {
+      throw new JsonPatchUnsupportedError(
+        "Cannot replace this YAML scalar because the affected range contains a YAML comment.",
+      );
+    }
+    const comment =
+      commentOffsets.length === 0
+        ? ""
+        : stripTrailingCarriageReturn(
+            text.slice(commentOffsets[0], lineEndIndex(text, commentOffsets[0])),
+          );
+    const hadEol = text.slice(spanStart, spanEnd).endsWith("\n");
+    const keyLine = `${keyPrefix}${keySource}:${comment ? ` ${comment}` : ""}`;
+    return `${text.slice(0, spanStart)}${keyLine}${eol}${blockLines.join(eol)}${hadEol ? eol : ""}${text.slice(spanEnd)}`;
+  }
+
+  if (resolution.parent instanceof YAMLSeq) {
+    if (resolution.parent.flow === true || !isNonEmptyPlainObject(value)) {
+      return null;
+    }
+    const itemLineStart = lineStartIndex(text, range[0]);
+    const prefix = text.slice(itemLineStart, range[0]);
+    if (!/^[ \t]*-[ \t]+$/.test(prefix)) {
+      return null;
+    }
+    const itemIndent = prefix.replace(/-[ \t]*$/, "");
+    const lines = renderYamlSeqItemLines(value, itemIndent, indentUnit);
+    const firstLine = lines[0].startsWith(prefix)
+      ? lines[0].slice(prefix.length)
+      : lines[0].trimStart();
+    const rest = lines.slice(1);
+    const lineEnd = lineEndIndex(text, range[0]);
+    const lineEndWithNewline = lineEndIncludingNewline(text, range[0]);
+    const hadEol = lineEndWithNewline > lineEnd;
+    const comment = extractYamlComment(text, range[1], lineEnd);
+    if (comment) {
+      const replacement = rest.length > 0 ? `${firstLine} ${comment}${eol}${rest.join(eol)}` : `${firstLine} ${comment}`;
+      return `${text.slice(0, range[0])}${replacement}${hadEol ? eol : ""}${text.slice(lineEndWithNewline)}`;
+    }
+    const oldText = text.slice(range[0], range[1]);
+    const replacement = rest.length > 0 ? `${firstLine}${eol}${rest.join(eol)}` : firstLine;
+    const trailingEol = oldText.endsWith("\r\n")
+      ? "\r\n"
+      : oldText.endsWith("\n")
+        ? "\n"
+        : "";
+    return `${text.slice(0, range[0])}${replacement}${trailingEol}${text.slice(range[1])}`;
+  }
+
+  return null;
+}
+
 function replaceYamlNodeValue(
   text: string,
   resolution: YamlResolution,
@@ -844,6 +1061,7 @@ function replaceYamlNodeValue(
       resolution.parentPair,
       value,
       eolFallback,
+      detectYamlIndentUnit(text, resolution.root),
     );
   }
 
@@ -865,6 +1083,78 @@ function replaceYamlNodeValue(
   const flowParent = resolution.parent instanceof YAMLMap || resolution.parent instanceof YAMLSeq
     ? resolution.parent.flow === true
     : false;
+  if (
+    commentsInside.length === 0 &&
+    !(node instanceof Scalar) &&
+    (node instanceof YAMLMap || node instanceof YAMLSeq) &&
+    (isNonEmptyPlainObject(value) || (Array.isArray(value) && value.length > 0))
+  ) {
+    const nodeRange = rangeOf(node);
+    const nodeText = text.slice(nodeRange[0], nodeRange[1]);
+    let container: YAMLMap | YAMLSeq = node;
+    if (resolution.parent instanceof YAMLMap || resolution.parent instanceof YAMLSeq) {
+      const parentRange = rangeOf(resolution.parent);
+      if (
+        resolution.parent.flow === true &&
+        text.slice(parentRange[0], parentRange[1]).includes("\n")
+      ) {
+        container = resolution.parent;
+      }
+    }
+    if (nodeText.includes("\n") || container !== node) {
+      const rendered = stringifyJsonFlowValue(
+        value,
+        flowValueBaseIndent(
+          text,
+          nodeRange[0],
+          flowParent && (resolution.parent instanceof YAMLMap || resolution.parent instanceof YAMLSeq)
+            ? resolution.parent
+            : null,
+        ),
+        detectFlowIndentUnit(text, container),
+        resolveEol(text, eolFallback),
+      );
+      const oldText = text.slice(nodeRange[0], nodeRange[1]);
+      const trailingEol = oldText.endsWith("\r\n")
+        ? "\r\n"
+        : oldText.endsWith("\n")
+          ? "\n"
+          : "";
+      return `${text.slice(0, nodeRange[0])}${rendered}${trailingEol}${text.slice(nodeRange[1])}`;
+    }
+  }
+  if (commentsInside.length === 0 && node instanceof Scalar && flowParent) {
+    const container = resolution.parent as YAMLMap | YAMLSeq;
+    const containerRange = rangeOf(container);
+    const containerText = text.slice(containerRange[0], containerRange[1]);
+    const multilineValue = isNonEmptyPlainObject(value) || (Array.isArray(value) && value.length > 0);
+    if (multilineValue && containerText.includes("\n")) {
+      const rendered = stringifyJsonFlowValue(
+        value,
+        flowValueBaseIndent(text, range[0], container),
+        detectFlowIndentUnit(text, container),
+        resolveEol(text, eolFallback),
+      );
+      const oldText = text.slice(range[0], range[1]);
+      const trailingEol = oldText.endsWith("\r\n")
+        ? "\r\n"
+        : oldText.endsWith("\n")
+          ? "\n"
+          : "";
+      return `${text.slice(0, range[0])}${rendered}${trailingEol}${text.slice(range[1])}`;
+    }
+  }
+  if (!flowParent && commentsInside.length === 0) {
+    const blockReplacement = replaceYamlScalarWithBlockValue(
+      text,
+      resolution,
+      value,
+      eolFallback,
+    );
+    if (blockReplacement !== null) {
+      return blockReplacement;
+    }
+  }
   let rendered: string;
   if (node instanceof Scalar) {
     rendered = renderYamlInline(value, { style: String(node.type), flow: flowParent });
@@ -950,11 +1240,14 @@ function replaceYamlBlockCollection(
   assertNoYamlCommentInSpan(text, commentSpanStart, commentSpanEnd, "replace this YAML collection");
   const inline = renderYamlInline(value);
   const eol = resolveEol(text, eolFallback);
+  const indentUnit = detectYamlIndentUnit(text, resolution.root);
 
   if (!resolution.parent) {
     const span = text.slice(range[0], range[2]);
     const trailingEol = span.endsWith("\r\n") ? "\r\n" : span.endsWith("\n") ? "\n" : "";
-    return `${text.slice(0, range[0])}${inline}${trailingEol}${text.slice(range[2])}`;
+    const blockLines = renderYamlBlockValueLines(value, "", indentUnit);
+    const rendered = blockLines ? blockLines.join(eol) : inline;
+    return `${text.slice(0, range[0])}${rendered}${trailingEol}${text.slice(range[2])}`;
   }
 
   if (resolution.parent instanceof YAMLMap && resolution.parentPair) {
@@ -975,27 +1268,40 @@ function replaceYamlBlockCollection(
           "Cannot replace this explicit-key YAML collection in place.",
         );
       }
-      const trailing = stripTrailingCarriageReturn(
-        text.slice(colon + 1, lineEndIndex(text, colon)),
-      );
-      const commentIndex = trailing.indexOf("#");
-      const comment = commentIndex === -1 ? "" : trailing.slice(commentIndex);
+      const comment = extractYamlComment(text, colon + 1, lineEndIndex(text, colon));
       const spanStart = colonLineStart;
       const spanEnd = Math.max(range[2], lineEndIncludingNewline(text, colon));
       const span = text.slice(spanStart, spanEnd);
       const hadEol = span.endsWith("\n");
+      const blockLines = renderYamlBlockValueLines(
+        value,
+        `${beforeColon}${indentUnit}`,
+        indentUnit,
+      );
+      if (blockLines) {
+        const colonLine = `${beforeColon}:${comment ? ` ${comment}` : ""}`;
+        return `${text.slice(0, spanStart)}${colonLine}${eol}${blockLines.join(eol)}${hadEol ? eol : ""}${text.slice(spanEnd)}`;
+      }
       const nextLine = `${beforeColon}: ${inline}${comment ? ` ${comment}` : ""}`;
       return `${text.slice(0, spanStart)}${nextLine}${hadEol ? eol : ""}${text.slice(spanEnd)}`;
     }
     const colon = findMappingColon(text, key);
-    const trailing = stripTrailingCarriageReturn(text.slice(colon + 1, keyLineEnd));
-    const commentIndex = trailing.indexOf("#");
-    const comment = commentIndex === -1 ? "" : trailing.slice(commentIndex);
+    const comment = extractYamlComment(text, colon + 1, keyLineEnd);
 
     const spanStart = keyLineStart;
     const spanEnd = Math.max(range[2], lineEndIncludingNewline(text, keyRange[1]));
     const span = text.slice(spanStart, spanEnd);
     const hadEol = span.endsWith("\n");
+    const keyColumn = keyPrefix.replace(/^\uFEFF/, "").length;
+    const blockLines = renderYamlBlockValueLines(
+      value,
+      `${" ".repeat(keyColumn)}${indentUnit}`,
+      indentUnit,
+    );
+    if (blockLines) {
+      const keyLine = `${keyPrefix}${keySource}:${comment ? ` ${comment}` : ""}`;
+      return `${text.slice(0, spanStart)}${keyLine}${eol}${blockLines.join(eol)}${hadEol ? eol : ""}${text.slice(spanEnd)}`;
+    }
     const nextLine = `${keyPrefix}${keySource}: ${inline}${comment ? ` ${comment}` : ""}`;
     return `${text.slice(0, spanStart)}${nextLine}${hadEol ? eol : ""}${text.slice(spanEnd)}`;
   }
@@ -1006,6 +1312,18 @@ function replaceYamlBlockCollection(
     const spanEnd = range[2];
     const span = text.slice(itemLineStart, spanEnd);
     const hadEol = span.endsWith("\n");
+    if (
+      isNonEmptyPlainObject(value) &&
+      (prefix.match(/-/g)?.length ?? 0) === 1
+    ) {
+      const itemIndent = prefix.replace(/-[ \t]*$/, "");
+      const lines = renderYamlSeqItemLines(value, itemIndent, indentUnit);
+      const firstLine = lines[0].startsWith(prefix)
+        ? lines[0]
+        : `${prefix}${lines[0].trimStart()}`;
+      const replacement = [firstLine, ...lines.slice(1)].join(eol);
+      return `${text.slice(0, itemLineStart)}${replacement}${hadEol ? eol : ""}${text.slice(spanEnd)}`;
+    }
     const nextLine = `${prefix}${inline}`;
     return `${text.slice(0, itemLineStart)}${nextLine}${hadEol ? eol : ""}${text.slice(spanEnd)}`;
   }
@@ -1013,12 +1331,165 @@ function replaceYamlBlockCollection(
   throw new BulkChangeError("unsupported_yaml", "Cannot replace this YAML collection in place.");
 }
 
+function detectFlowIndentUnit(text: string, node: YAMLMap | YAMLSeq): string {
+  const range = rangeOf(node);
+  const lineStart = lineStartIndex(text, range[0]);
+  const lineIndent = text.slice(lineStart, range[0]).match(/^[ \t]*/)?.[0] ?? "";
+  let entryIndent = "";
+  if (node instanceof YAMLMap && node.items.length > 0) {
+    const lastPair = node.items[node.items.length - 1] as Pair<unknown, unknown>;
+    entryIndent = leadingIndentAt(text, rangeOf(lastPair.key as Node)[0]);
+  } else if (node instanceof YAMLSeq && node.items.length > 0) {
+    entryIndent = leadingIndentAt(text, rangeOf(node.items[node.items.length - 1] as Node)[0]);
+  }
+  const delta = entryIndent.length - lineIndent.length;
+  return /^ +$/.test(entryIndent) && delta > 0 && delta <= 8
+    ? " ".repeat(delta)
+    : "  ";
+}
+
+function lastColonOutsideQuotes(value: string): number {
+  let quote: "\"" | "'" | null = null;
+  let escaped = false;
+  let colon = -1;
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    if (quote === "\"") {
+      if (escaped) {
+        escaped = false;
+      } else if (char === "\\") {
+        escaped = true;
+      } else if (char === "\"") {
+        quote = null;
+      }
+      continue;
+    }
+    if (quote === "'") {
+      if (char === "'") {
+        if (value[index + 1] === "'") {
+          index += 1;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (char === "\"" || char === "'") {
+      quote = char;
+    } else if (char === ":") {
+      colon = index;
+    }
+  }
+  return colon;
+}
+
+function lineStructuralColumn(prefix: string): number {
+  const source = prefix.startsWith("\uFEFF") ? prefix.slice(1) : prefix;
+  if (isWhitespaceOnly(source)) {
+    return source.length;
+  }
+  const lastFlowOpen = Math.max(source.lastIndexOf("{"), source.lastIndexOf("["));
+  if (lastFlowOpen !== -1) {
+    const tail = source.slice(lastFlowOpen + 1);
+    const tailColon = lastColonOutsideQuotes(tail);
+    if (tailColon !== -1) {
+      const before = tail.slice(0, tailColon);
+      const head = before.match(/^[ \t]*(?:-[ \t]+)*/)?.[0] ?? "";
+      return lastFlowOpen + 1 + head.length;
+    }
+  }
+  const colon = lastColonOutsideQuotes(source);
+  if (colon !== -1) {
+    const before = source.slice(0, colon);
+    const head = before.match(/^[ \t]*(?:-[ \t]+)*/)?.[0] ?? "";
+    return head.length;
+  }
+  const lastDash = source.lastIndexOf("-");
+  if (lastDash !== -1 && /-[ \t]*$/.test(source)) {
+    return lastDash;
+  }
+  return source.match(/^[ \t]*/)?.[0]?.length ?? 0;
+}
+
+function flowEntryIndent(text: string, node: YAMLMap | YAMLSeq): string {
+  const range = rangeOf(node);
+  let lastOffset: number | null = null;
+  if (node instanceof YAMLMap && node.items.length > 0) {
+    const lastPair = node.items[node.items.length - 1] as Pair<unknown, unknown>;
+    lastOffset = rangeOf(lastPair.key as Node)[0];
+  } else if (node instanceof YAMLSeq && node.items.length > 0) {
+    lastOffset = rangeOf(node.items[node.items.length - 1] as Node)[0];
+  }
+  if (lastOffset !== null) {
+    const lastLineStart = lineStartIndex(text, lastOffset);
+    const lastPrefix = text.slice(lastLineStart, lastOffset);
+    if (/^[ \t]+$/.test(lastPrefix)) {
+      return lastPrefix;
+    }
+  }
+  const lineStart = lineStartIndex(text, range[0]);
+  const prefix = text.slice(lineStart, range[0]);
+  const base = " ".repeat(lineStructuralColumn(prefix));
+  return `${base}${detectFlowIndentUnit(text, node)}`;
+}
+
+function flowValueBaseIndent(
+  text: string,
+  offset: number,
+  flowContainer: YAMLMap | YAMLSeq | null,
+): string {
+  const lineStart = lineStartIndex(text, offset);
+  const prefix = text.slice(lineStart, offset);
+  if (isWhitespaceOnly(prefix)) {
+    return prefix;
+  }
+  if (flowContainer) {
+    return flowEntryIndent(text, flowContainer);
+  }
+  return " ".repeat(lineStructuralColumn(prefix));
+}
+
+function stringifyJsonFlowValue(
+  value: unknown,
+  indent: string,
+  indentUnit: string,
+  eol: string,
+): string {
+  if (isNonEmptyPlainObject(value)) {
+    const childIndent = `${indent}${indentUnit}`;
+    const entries = orderedJsonPropertyNames(value).map(
+      (key) =>
+        `${childIndent}${JSON.stringify(key)}: ${stringifyJsonFlowValue(value[key], childIndent, indentUnit, eol)}`,
+    );
+    return `{${eol}${entries.join(`,${eol}`)}${eol}${indent}}`;
+  }
+  if (Array.isArray(value) && value.length > 0) {
+    const childIndent = `${indent}${indentUnit}`;
+    const items = value.map(
+      (item) => `${childIndent}${stringifyJsonFlowValue(item, childIndent, indentUnit, eol)}`,
+    );
+    return `[${eol}${items.join(`,${eol}`)}${eol}${indent}]`;
+  }
+  return stringifyJsonCompact(value);
+}
+
 function flowMapAdd(text: string, map: YAMLMap, key: string, value: unknown): string {
   const range = rangeOf(map);
-  const valueText = stringifyJsonCompact(value);
   const keyText = JSON.stringify(key);
   const closeIndex = range[1] - 1;
+  const containerText = text.slice(range[0], range[1]);
+  const multiline = containerText.includes("\n");
+  const eol = detectEol(text);
+  const renderEntry = (indent: string): string =>
+    `${indent}${keyText}: ${stringifyJsonFlowValue(value, indent, detectFlowIndentUnit(text, map), eol)}`;
+
   if (map.items.length === 0) {
+    if (multiline) {
+      const closeLineStart = lineStartIndex(text, closeIndex);
+      const entryIndent = flowEntryIndent(text, map);
+      return `${text.slice(0, closeLineStart)}${renderEntry(entryIndent)}${eol}${text.slice(closeLineStart)}`;
+    }
+    const valueText = stringifyJsonCompact(value);
     return `${text.slice(0, closeIndex)}${keyText}: ${valueText}${text.slice(closeIndex)}`;
   }
 
@@ -1030,18 +1501,44 @@ function flowMapAdd(text: string, map: YAMLMap, key: string, value: unknown): st
     scan += 1;
   }
   if (text[scan] === ",") {
+    if (multiline) {
+      const lineEnd = lineEndIncludingNewline(text, scan + 1);
+      if (lineEnd <= closeIndex) {
+        const entryIndent = flowEntryIndent(text, map);
+        return `${text.slice(0, lineEnd)}${renderEntry(entryIndent)}${eol}${text.slice(lineEnd)}`;
+      }
+    }
+    const valueText = stringifyJsonCompact(value);
     return `${text.slice(0, scan + 1)} ${keyText}: ${valueText}${text.slice(scan + 1)}`;
   }
+
+  const lineEnd = lineEndIncludingNewline(text, lastEnd);
+  if (multiline && text.slice(lastEnd, lineEnd).includes("\n") && lineEnd <= closeIndex) {
+    const entryIndent = flowEntryIndent(text, map);
+    const comma = text[lastEnd] === "#" ? ", " : ",";
+    return `${text.slice(0, lastEnd)}${comma}${text.slice(lastEnd, lineEnd)}${renderEntry(entryIndent)}${eol}${text.slice(lineEnd)}`;
+  }
+
+  const valueText = stringifyJsonCompact(value);
   const separator = text.slice(0, lastEnd).endsWith(":") ? " , " : ", ";
   return `${text.slice(0, lastEnd)}${separator}${keyText}: ${valueText}${text.slice(lastEnd)}`;
 }
 
 function flowSeqAdd(text: string, seq: YAMLSeq, index: number, value: unknown): string {
   const range = rangeOf(seq);
-  const valueText = stringifyJsonCompact(value);
   const closeIndex = range[1] - 1;
   const children = seq.items as Node[];
+  const containerText = text.slice(range[0], range[1]);
+  const multiline = containerText.includes("\n");
+  const eol = detectEol(text);
   if (children.length === 0) {
+    if (multiline) {
+      const closeLineStart = lineStartIndex(text, closeIndex);
+      const entryIndent = flowEntryIndent(text, seq);
+      const valueText = stringifyJsonFlowValue(value, entryIndent, detectFlowIndentUnit(text, seq), eol);
+      return `${text.slice(0, closeLineStart)}${entryIndent}${valueText}${eol}${text.slice(closeLineStart)}`;
+    }
+    const valueText = stringifyJsonCompact(value);
     return `${text.slice(0, closeIndex)}${valueText}${text.slice(closeIndex)}`;
   }
   if (index === children.length) {
@@ -1051,19 +1548,39 @@ function flowSeqAdd(text: string, seq: YAMLSeq, index: number, value: unknown): 
       scan += 1;
     }
     if (text[scan] === ",") {
+      if (multiline) {
+        const lineEnd = lineEndIncludingNewline(text, scan + 1);
+        if (lineEnd <= closeIndex) {
+          const entryIndent = flowEntryIndent(text, seq);
+          const valueText = stringifyJsonFlowValue(value, entryIndent, detectFlowIndentUnit(text, seq), eol);
+          return `${text.slice(0, lineEnd)}${entryIndent}${valueText}${eol}${text.slice(lineEnd)}`;
+        }
+      }
+      const valueText = stringifyJsonCompact(value);
       return `${text.slice(0, scan + 1)} ${valueText}${text.slice(scan + 1)}`;
     }
+    const lineEnd = lineEndIncludingNewline(text, lastEnd);
+    if (multiline && text.slice(lastEnd, lineEnd).includes("\n") && lineEnd <= closeIndex) {
+      const entryIndent = flowEntryIndent(text, seq);
+      const valueText = stringifyJsonFlowValue(value, entryIndent, detectFlowIndentUnit(text, seq), eol);
+      const comma = text[lastEnd] === "#" ? ", " : ",";
+      return `${text.slice(0, lastEnd)}${comma}${text.slice(lastEnd, lineEnd)}${entryIndent}${valueText}${eol}${text.slice(lineEnd)}`;
+    }
+    const valueText = stringifyJsonCompact(value);
     const separator = text.slice(0, lastEnd).endsWith(":") ? " , " : ", ";
     return `${text.slice(0, lastEnd)}${separator}${valueText}${text.slice(lastEnd)}`;
   }
   const target = children[index];
   const targetRange = rangeOf(target);
-  if (text.slice(range[0], range[1]).includes("\n") && isOnOwnLine(text, targetRange[0])) {
+  if (multiline && isOnOwnLine(text, targetRange[0])) {
     const lineStart = lineStartIndex(text, targetRange[0]);
     const indent = text.slice(lineStart, targetRange[0]);
-    return `${text.slice(0, lineStart)}${indent}${valueText},${detectEol(text)}${text.slice(lineStart)}`;
+    const indentUnit = detectFlowIndentUnit(text, seq);
+    const valueText = stringifyJsonFlowValue(value, indent, indentUnit, eol);
+    return `${text.slice(0, lineStart)}${indent}${valueText},${eol}${text.slice(lineStart)}`;
   }
   assertEditableNode(target);
+  const valueText = stringifyJsonCompact(value);
   return `${text.slice(0, targetRange[0])}${valueText}, ${text.slice(targetRange[0])}`;
 }
 
@@ -1116,14 +1633,16 @@ function addYamlMapMember(
   map: YAMLMap,
   key: string,
   value: unknown,
-  eolFallback?: string | null,
+  eolFallback: string | null | undefined,
+  indentUnit: string,
 ): string {
   if (map.flow === true) {
     return flowMapAdd(text, map, key, value);
   }
   const indent = mapIndent(text, map);
-  const line = `${indent}${formatYamlKey(key)}: ${renderYamlInline(value)}`;
-  return insertYamlBlockLine(text, mapEntryEnd(text, map), line, eolFallback);
+  const eol = resolveEol(text, eolFallback);
+  const lines = renderYamlMapEntryLines(key, value, indent, indent, indentUnit);
+  return insertYamlBlockLine(text, mapEntryEnd(text, map), lines.join(eol), eolFallback);
 }
 
 function insertYamlBlockLine(
@@ -1353,7 +1872,14 @@ function addYamlValue(
       };
       return replaceYamlNodeValue(text, targetResolution, value, eolFallback);
     }
-    return addYamlMapMember(text, parent, last, value, eolFallback);
+    return addYamlMapMember(
+      text,
+      parent,
+      last,
+      value,
+      eolFallback,
+      detectYamlIndentUnit(text, root),
+    );
   }
   if (parent instanceof YAMLSeq) {
     const index = parseArrayIndex(last, parent.items.length, true);

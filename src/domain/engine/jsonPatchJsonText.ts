@@ -149,11 +149,22 @@ function resolveJsonPath(root: Node, segments: string[]): JsonResolution {
   return { node: current, parent, parentProperty, parentIndex, key };
 }
 
-function replaceJsonNode(text: string, node: Node, value: unknown): string {
+function replaceJsonNode(
+  text: string,
+  node: Node,
+  value: unknown,
+  multilineContext = false,
+): string {
   const oldText = text.slice(node.offset, node.offset + node.length);
-  const rendered = oldText.includes("\n")
-    ? formatJsonPretty(value, leadingIndentAt(text, node.offset), detectIndentUnit(text), detectEol(text))
-    : stringifyJsonCompact(value);
+  const rendered =
+    oldText.includes("\n") || multilineContext
+      ? formatJsonPretty(
+          value,
+          leadingIndentAt(text, node.offset),
+          detectIndentUnit(text),
+          detectEol(text),
+        )
+      : stringifyJsonCompact(value);
   return `${text.slice(0, node.offset)}${rendered}${text.slice(node.offset + node.length)}`;
 }
 
@@ -163,7 +174,6 @@ function replaceJsonRoot(text: string, root: Node, value: unknown): string {
 
 function insertJsonObjectMember(text: string, objectNode: Node, key: string, value: unknown): string {
   const children = objectNode.children ?? [];
-  const valueText = stringifyJsonCompact(value);
   const keyText = JSON.stringify(key);
   const containerText = text.slice(objectNode.offset, objectNode.offset + objectNode.length);
   const multiline = containerText.includes("\n");
@@ -176,6 +186,7 @@ function insertJsonObjectMember(text: string, objectNode: Node, key: string, val
       const closeIndex = objectNode.offset + objectNode.length - 1;
       const closeLineStart = lineStartIndex(text, closeIndex);
       const childIndent = `${baseIndent}${indentUnit}`;
+      const valueText = formatJsonPretty(value, childIndent, indentUnit, eol);
       return (
         text.slice(0, closeLineStart) +
         `${childIndent}${keyText}: ${valueText}${eol}` +
@@ -183,6 +194,7 @@ function insertJsonObjectMember(text: string, objectNode: Node, key: string, val
       );
     }
     const insertAt = objectNode.offset + 1;
+    const valueText = stringifyJsonCompact(value);
     return `${text.slice(0, insertAt)}${keyText}: ${valueText}${text.slice(insertAt)}`;
   }
 
@@ -192,18 +204,19 @@ function insertJsonObjectMember(text: string, objectNode: Node, key: string, val
     const childIndent = isOnOwnLine(text, lastChild.offset)
       ? leadingIndentAt(text, lastChild.offset)
       : `${baseIndent}${indentUnit}`;
+    const valueText = formatJsonPretty(value, childIndent, indentUnit, eol);
     return (
       text.slice(0, lastEnd) +
       `,${eol}${childIndent}${keyText}: ${valueText}` +
       text.slice(lastEnd)
     );
   }
+  const valueText = stringifyJsonCompact(value);
   return `${text.slice(0, lastEnd)}, ${keyText}: ${valueText}${text.slice(lastEnd)}`;
 }
 
 function insertJsonArrayItem(text: string, arrayNode: Node, index: number, value: unknown): string {
   const children = arrayNode.children ?? [];
-  const valueText = stringifyJsonCompact(value);
   const containerText = text.slice(arrayNode.offset, arrayNode.offset + arrayNode.length);
   const multiline = containerText.includes("\n");
   const baseIndent = leadingIndentAt(text, arrayNode.offset);
@@ -215,6 +228,7 @@ function insertJsonArrayItem(text: string, arrayNode: Node, index: number, value
       const closeIndex = arrayNode.offset + arrayNode.length - 1;
       const closeLineStart = lineStartIndex(text, closeIndex);
       const childIndent = `${baseIndent}${indentUnit}`;
+      const valueText = formatJsonPretty(value, childIndent, indentUnit, eol);
       return (
         text.slice(0, closeLineStart) +
         `${childIndent}${valueText}${eol}` +
@@ -222,6 +236,7 @@ function insertJsonArrayItem(text: string, arrayNode: Node, index: number, value
       );
     }
     const insertAt = arrayNode.offset + 1;
+    const valueText = stringifyJsonCompact(value);
     return `${text.slice(0, insertAt)}${valueText}${text.slice(insertAt)}`;
   }
 
@@ -232,8 +247,10 @@ function insertJsonArrayItem(text: string, arrayNode: Node, index: number, value
       const childIndent = isOnOwnLine(text, lastChild.offset)
         ? leadingIndentAt(text, lastChild.offset)
         : `${baseIndent}${indentUnit}`;
+      const valueText = formatJsonPretty(value, childIndent, indentUnit, eol);
       return `${text.slice(0, lastEnd)},${eol}${childIndent}${valueText}${text.slice(lastEnd)}`;
     }
+    const valueText = stringifyJsonCompact(value);
     return `${text.slice(0, lastEnd)}, ${valueText}${text.slice(lastEnd)}`;
   }
 
@@ -241,8 +258,10 @@ function insertJsonArrayItem(text: string, arrayNode: Node, index: number, value
   if (multiline && isOnOwnLine(text, target.offset)) {
     const lineStart = lineStartIndex(text, target.offset);
     const indent = text.slice(lineStart, target.offset);
+    const valueText = formatJsonPretty(value, indent, indentUnit, eol);
     return `${text.slice(0, lineStart)}${indent}${valueText},${eol}${text.slice(lineStart)}`;
   }
+  const valueText = stringifyJsonCompact(value);
   return `${text.slice(0, target.offset)}${valueText}, ${text.slice(target.offset)}`;
 }
 
@@ -356,7 +375,8 @@ function addJsonValue(text: string, root: Node, segments: string[], value: unkno
   if (parent.type === "object") {
     const property = findProperty(parent, last);
     if (property && property.children && property.children.length >= 2) {
-      return replaceJsonNode(text, property.children[1], value);
+      const parentText = text.slice(parent.offset, parent.offset + parent.length);
+      return replaceJsonNode(text, property.children[1], value, parentText.includes("\n"));
     }
     return insertJsonObjectMember(text, parent, last, value);
   }
@@ -441,8 +461,11 @@ function applyJsonOperation(text: string, documentIndex: number | null, edit: Js
       if (segments.length === 0) {
         return replaceJsonRoot(text, root, edit.value);
       }
-      const target = resolveJsonPath(root, segments).node;
-      return replaceJsonNode(text, target, edit.value);
+      const resolved = resolveJsonPath(root, segments);
+      const parentText = resolved.parent
+        ? text.slice(resolved.parent.offset, resolved.parent.offset + resolved.parent.length)
+        : "";
+      return replaceJsonNode(text, resolved.node, edit.value, parentText.includes("\n"));
     }
     case "test": {
       const root = parseJsonDocument(text);
