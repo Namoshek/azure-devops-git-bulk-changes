@@ -10,6 +10,7 @@ const OPERATIONS: { kind: OperationKind; label: string; iconName: string }[] = [
   { kind: "add", label: "Add file", iconName: "PageAdd" },
   { kind: "addContent", label: "Add content", iconName: "TextField" },
   { kind: "applyPatch", label: "Apply Git patch", iconName: "BranchCompare" },
+  { kind: "jsonPatch", label: "JSON patch", iconName: "Edit" },
   { kind: "delete", label: "Delete", iconName: "Delete" },
   { kind: "rename", label: "Rename / move", iconName: "Rename" },
   { kind: "replace", label: "Replace content", iconName: "Edit" },

@@ -67,6 +67,32 @@ By default, `replace` treats `find` as a literal string. Set `useRegex: true` to
 
 For example, `POOL=linux` becomes `pool[linux]`.
 
+### JSON patches
+
+`jsonPatch` applies ordered RFC 6902 JSON Patch operations (`add`, `remove`, `replace`, `move`, `copy`, `test`) to JSON and YAML files without reformatting unaffected lines, comments, indentation or key order. Use `path` for one file or `pathPattern` to patch many, and `documentIndex` for a specific document in multi-document YAML. `onNoMatch: skip` makes heterogeneous repository sets safe when a file or path is missing.
+
+```yaml
+- jsonPatch:
+    path: /deploy/deployment.yaml
+    onNoMatch: skip
+    patches:
+      - op: test
+        path: /kind
+        value: Deployment
+      - op: replace
+        path: /spec/replicas
+        value: 4
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: APP_ENV
+          value: production
+      - op: remove
+        path: /metadata/labels/deprecated
+```
+
+See the [operations documentation](docs/overview.md#json-patches) for the full behavior and limitations.
+
 ## Getting started
 
 ### 1. Install the extension

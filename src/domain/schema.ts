@@ -1,5 +1,5 @@
 import { parseDocument, Scalar, YAMLMap, YAMLParseError, YAMLSeq } from "yaml";
-import type { Node } from "yaml";
+import type { Node, Pair } from "yaml";
 import { z } from "zod";
 import {
   AddContentOperation,
@@ -9,6 +9,11 @@ import {
   BulkOperation,
   ContentPosition,
   DeleteOperation,
+  JsonPatchEdit,
+  JsonPatchFormat,
+  JsonPatchNoMatchBehavior,
+  JsonPatchOp,
+  JsonPatchOperation,
   MissingFileBehavior,
   MissingSourceBehavior,
   NoMatchBehavior,
@@ -18,8 +23,151 @@ import {
 } from "./types";
 import { compilePathPattern, isPathPattern, tryNormalizeGitPath } from "./engine/pathUtils";
 import { parseGitPatch } from "./engine/gitPatch";
+import {
+  defineOwnProperty,
+  isJsonCompatibleValue,
+  isNumberTokenExactlyRepresentable,
+  setJsonPropertyOrder,
+} from "./engine/jsonPatchCore";
 
 const VALID_FLAGS = /^[igmusvy]*$/;
+const JSON_POINTER_PATTERN = /^(?:|(?:\/(?:~[01]|[^~/])*)*)$/;
+const ALLOWED_JSON_PATCH_OPS: readonly JsonPatchOp[] = ["add", "remove", "replace", "move", "copy", "test"];
+
+function decodeJsonPointer(pointer: string): string[] {
+  if (pointer === "") {
+    return [];
+  }
+  return pointer
+    .slice(1)
+    .split("/")
+    .map((segment) => segment.replace(/~1/g, "/").replace(/~0/g, "~"));
+}
+
+function countYamlOperations(root: Node | null): number {
+  if (!(root instanceof YAMLMap)) {
+    return 0;
+  }
+  const pair = (root.items as Pair<unknown, unknown>[]).find(
+    (item) => item.key instanceof Scalar && String(item.key.value) === "operations",
+  );
+  return pair?.value instanceof YAMLSeq ? pair.value.items.length : 0;
+}
+
+function yamlVersionOfDocument(document: ReturnType<typeof parseDocument>): string | undefined {
+  const directives = document.directives as { yaml?: { version?: string } } | undefined;
+  return directives?.yaml?.version;
+}
+
+function validateDefinitionYamlTree(
+  node: Node | null,
+  yamlText: string,
+  path: (string | number)[] = [],
+  yamlVersion?: string,
+): ParseDiagnostic | null {
+  if (!node) {
+    return null;
+  }
+  if (node instanceof Scalar) {
+    if (typeof node.value === "number") {
+      const range = node.range;
+      const token = range ? yamlText.slice(range[0], range[1]) : String(node.value);
+      if (!isNumberTokenExactlyRepresentable(token, node.value, { yamlVersion })) {
+        return {
+          path,
+          code: "invalid_number",
+          message: `YAML number ${token} cannot be represented exactly as a JSON-compatible number.`,
+          ...nodeOffsets(node),
+        };
+      }
+    }
+    return null;
+  }
+  if (node instanceof YAMLSeq) {
+    for (let index = 0; index < node.items.length; index += 1) {
+      const issue = validateDefinitionYamlTree(
+        node.items[index] as Node | null,
+        yamlText,
+        [...path, index],
+        yamlVersion,
+      );
+      if (issue) {
+        return issue;
+      }
+    }
+    return null;
+  }
+  if (node instanceof YAMLMap) {
+    const seen = new Set<string>();
+    for (const item of node.items as Pair<unknown, unknown>[]) {
+      const key = item.key as Node;
+      if (!(key instanceof Scalar)) {
+        return {
+          path,
+          code: "invalid_yaml_key",
+          message: "YAML mapping keys in the definition must be scalar values.",
+          ...nodeOffsets(key),
+        };
+      }
+      const keyName = String(key.value);
+      if (seen.has(keyName)) {
+        return {
+          path,
+          code: "duplicate_yaml_key",
+          message: `YAML mapping contains distinct keys that both map to "${keyName}".`,
+          ...nodeOffsets(key),
+        };
+      }
+      seen.add(keyName);
+      const keyIssue = validateDefinitionYamlTree(key, yamlText, [...path, keyName], yamlVersion);
+      if (keyIssue) {
+        return keyIssue;
+      }
+      const valueIssue = validateDefinitionYamlTree(
+        item.value as Node | null,
+        yamlText,
+        [...path, keyName],
+        yamlVersion,
+      );
+      if (valueIssue) {
+        return valueIssue;
+      }
+    }
+  }
+  return null;
+}
+
+function convertParsedYamlValue(value: unknown, seen: WeakMap<object, unknown> = new WeakMap()): unknown {
+  if (value instanceof Map) {
+    const cached = seen.get(value);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const result: Record<string, unknown> = {};
+    seen.set(value, result);
+    const keys: string[] = [];
+    for (const [rawKey, rawValue] of value) {
+      const key = String(rawKey);
+      keys.push(key);
+      defineOwnProperty(result, key, convertParsedYamlValue(rawValue, seen));
+    }
+    setJsonPropertyOrder(result, keys);
+    return result;
+  }
+  if (Array.isArray(value)) {
+    const cached = seen.get(value);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const result: unknown[] = [];
+    seen.set(value, result);
+    for (const item of value) {
+      result.push(convertParsedYamlValue(item, seen));
+    }
+    return result;
+  }
+  return value;
+}
 
 const pathField = z
   .string()
@@ -272,6 +420,197 @@ const applyPatchSchema = z.strictObject({
     }),
 });
 
+const jsonPointerField = z
+  .string()
+  .refine((value) => value === "" || value.startsWith("/"), "must be a JSON Pointer starting with '/'")
+  .refine(
+    (value) => JSON_POINTER_PATTERN.test(value),
+    "contains an invalid '~' escape; use '~0' for '~' and '~1' for '/'",
+  )
+  .meta({
+    title: "JSON Pointer",
+    description:
+      "An RFC 6901 JSON Pointer identifying the value inside the target document, for example " +
+      "'/spec/replicas' or '/spec/containers/0/image'. The empty string addresses the document root; " +
+      "root removal is not supported. Escape '/' as '~1' and '~' as '~0'.",
+  });
+
+const jsonPatchEditSchema = z
+  .strictObject({
+    op: z.enum(ALLOWED_JSON_PATCH_OPS as [JsonPatchOp, ...JsonPatchOp[]]).meta({
+      title: "Patch operation",
+      description:
+        "The RFC 6902 operation: add, remove, replace, move, copy or test. Operations are applied " +
+        "in order, so later paths see the result of earlier operations.",
+    }),
+    path: jsonPointerField.meta({
+      title: "Target path",
+      description:
+        "The JSON Pointer to the value being added, removed, replaced or tested. For move and copy, " +
+        "this is the destination path.",
+    }),
+    from: jsonPointerField.optional().meta({
+      title: "Source path",
+      description: "The JSON Pointer to the value being moved or copied. Only valid for move and copy.",
+    }),
+    value: z.unknown().optional().meta({
+      title: "Patch value",
+      description:
+        "The JSON-compatible YAML value to add, replace or compare against for test. Required for " +
+        "add, replace and test; not allowed for remove, move or copy.",
+    }),
+  })
+  .superRefine((entry, context) => {
+    const needsValue = entry.op === "add" || entry.op === "replace" || entry.op === "test";
+    const needsFrom = entry.op === "move" || entry.op === "copy";
+
+    if (needsValue && entry.value === undefined) {
+      context.addIssue({ code: "custom", path: ["value"], message: `is required when op is ${entry.op}` });
+    } else if (needsValue && !isJsonCompatibleValue(entry.value)) {
+      context.addIssue({
+        code: "custom",
+        path: ["value"],
+        message: "must be a JSON-compatible value (null, boolean, finite number, string, array or object)",
+      });
+    } else if (!needsValue && entry.value !== undefined) {
+      context.addIssue({
+        code: "custom",
+        path: ["value"],
+        message: `is not allowed when op is ${entry.op}`,
+      });
+    }
+
+    if (needsFrom && entry.from === undefined) {
+      context.addIssue({ code: "custom", path: ["from"], message: `is required when op is ${entry.op}` });
+    } else if (!needsFrom && entry.from !== undefined) {
+      context.addIssue({
+        code: "custom",
+        path: ["from"],
+        message: `is only allowed when op is move or copy`,
+      });
+    }
+
+    if (entry.op === "remove" && entry.path === "") {
+      context.addIssue({
+        code: "custom",
+        path: ["path"],
+        message: "cannot be empty for remove; removing the YAML/JSON document root is not supported",
+      });
+    }
+
+    if (entry.op === "move" && entry.from !== undefined) {
+      const validPointer = (pointer: string) =>
+        pointer === "" || (pointer.startsWith("/") && JSON_POINTER_PATTERN.test(pointer));
+      if (validPointer(entry.from) && validPointer(entry.path)) {
+        const fromSegments = decodeJsonPointer(entry.from);
+        const pathSegments = decodeJsonPointer(entry.path);
+        if (
+          fromSegments.length < pathSegments.length &&
+          fromSegments.every((segment, index) => segment === pathSegments[index])
+        ) {
+          context.addIssue({
+            code: "custom",
+            path: ["from"],
+            message: "must not be a proper prefix of path for a move operation",
+          });
+        }
+      }
+    }
+  })
+  .meta({
+    title: "JSON Patch operation",
+    description:
+      "One RFC 6902 operation. The target file is parsed, the operation is validated against its " +
+      "value, and only the addressed value's source location is rewritten so unaffected lines, " +
+      "comments, indentation and key order stay byte-for-byte identical.",
+  });
+
+const jsonPatchSchema = z.strictObject({
+  jsonPatch: z
+    .strictObject({
+      path: pathField
+        .nullable()
+        .default(null)
+        .meta({
+          title: "Exact file path",
+          description:
+            "The single JSON or YAML file to patch. Give exactly one of 'path' or 'pathPattern': " +
+            "use this key for one exact file, and use pathPattern to patch many files with a single operation.",
+        }),
+      pathPattern: patternField
+        .nullable()
+        .default(null)
+        .meta({
+          title: "Wildcard file pattern",
+          description:
+            "Instead of a single file, selects every file whose path matches this glob pattern. " +
+            "The format is detected for each file when format is 'auto'. Give exactly one of 'path' or 'pathPattern'.",
+        }),
+      format: z
+        .enum(["auto", "json", "yaml"])
+        .default("auto")
+        .meta({
+          title: "File format",
+          description:
+            "'auto' (the default) detects JSON from '.json' and YAML from '.yaml' or '.yml'. Use " +
+            "'json' or 'yaml' to patch a file with another extension. Files with an unknown extension " +
+            "are skipped when onNoMatch is 'skip', and reported as an error otherwise.",
+        }),
+      documentIndex: z
+        .number()
+        .int()
+        .min(0, "must be 0 or greater")
+        .nullable()
+        .default(null)
+        .meta({
+          title: "YAML document index",
+          description:
+            "The zero-based document to patch in a multi-document YAML file (documents separated by '---'). " +
+            "Leave empty to require a single document; multi-document YAML files then report a mismatch.",
+        }),
+      patches: z
+        .array(jsonPatchEditSchema)
+        .min(1, "at least one patch operation is required")
+        .meta({
+          title: "Patch operations",
+          description:
+            "The ordered list of RFC 6902 operations applied to each selected file. All patches for a " +
+            "file are applied atomically: if one operation fails and onNoMatch is 'skip', the file is left unchanged.",
+        }),
+      onNoMatch: z
+        .enum(["error", "skip"])
+        .default("error")
+        .meta({
+          title: "No match handling",
+          description:
+            "What happens when the target file is missing, a path does not exist, an array index is out of " +
+            "bounds or a test operation fails. 'error' (the default) fails the repository; 'skip' leaves " +
+            "the file unchanged and reports that nothing was applied. Malformed documents are still errors.",
+        }),
+      patternNoMatch: z
+        .enum(["error", "skip"])
+        .default("skip")
+        .meta({
+          title: "Pattern without matches",
+          description:
+            "What happens when pathPattern selects no files at all. 'error' reports the operation as failed, " +
+            "and 'skip' (the default) reports that there was nothing to do. This setting is ignored when path " +
+            "is used instead of pathPattern.",
+        }),
+    })
+    .superRefine((op, context) => {
+      if ((op.path === null) === (op.pathPattern === null)) {
+        context.addIssue({ code: "custom", message: "must give exactly one of 'path' or 'pathPattern'" });
+      }
+    })
+    .meta({
+      title: "Apply JSON patches",
+      description:
+        "Apply ordered RFC 6902 JSON Patch operations to one exact file or every file selected by pathPattern. " +
+        "Supports JSON and YAML while preserving unaffected lines, comments, indentation, line endings and key order.",
+    }),
+});
+
 const deleteSchema = z.strictObject({
   delete: z
     .strictObject({
@@ -484,6 +823,7 @@ const operationSchema = z.union([
   addContentSchema,
   applyPatchSchema,
   deleteSchema,
+  jsonPatchSchema,
   renameSchema,
   replaceSchema,
 ]);
@@ -603,7 +943,146 @@ export const definitionSchema = z.strictObject({
     }),
 });
 
-export const definitionJsonSchema = z.toJSONSchema(definitionSchema, { target: "draft-07", io: "input" });
+interface JsonSchemaNode {
+  [key: string]: unknown;
+  properties?: Record<string, JsonSchemaNode>;
+  anyOf?: JsonSchemaNode[];
+  oneOf?: JsonSchemaNode[];
+  allOf?: JsonSchemaNode[];
+  items?: JsonSchemaNode;
+  required?: string[];
+  title?: string;
+  description?: string;
+}
+
+function refineJsonPatchJsonSchema(schema: JsonSchemaNode): void {
+  const operationItems = schema.properties?.operations?.items;
+  const operationBranches = operationItems?.anyOf ?? operationItems?.oneOf ?? [];
+  const patchBranch = operationBranches.find(
+    (branch) => branch.properties?.jsonPatch !== undefined,
+  );
+  const patchSchema = patchBranch?.properties?.jsonPatch;
+  const patchItems = patchSchema?.properties?.patches?.items;
+  if (!patchSchema || !patchItems?.properties) {
+    return;
+  }
+
+  const baseProps = patchItems.properties;
+  const pointerPattern = "^(?:$|/(?:[^~]|~[01])*$)";
+  const nonRootPointerPattern = "^/(?:[^~]|~[01])*$";
+  const jsonValueSchema: JsonSchemaNode = {
+    anyOf: [
+      { type: ["null", "boolean", "string"] },
+      { type: "number" },
+      {
+        type: "array",
+        items: { $ref: "#/definitions/jsonPatchValue" },
+      },
+      {
+        type: "object",
+        additionalProperties: { $ref: "#/definitions/jsonPatchValue" },
+      },
+    ],
+  };
+  schema.definitions = {
+    ...((schema.definitions as Record<string, JsonSchemaNode> | undefined) ?? {}),
+    jsonPatchValue: jsonValueSchema,
+  };
+
+  const makeBranch = (
+    op: string,
+    needsValue: boolean,
+    needsFrom: boolean,
+    pathPattern: string,
+  ): JsonSchemaNode => {
+    const properties: Record<string, JsonSchemaNode> = {
+      op: { ...baseProps.op, const: op, enum: [op] },
+      path: { ...baseProps.path, type: "string", pattern: pathPattern },
+    };
+    const required = ["op", "path"];
+    if (needsFrom) {
+      properties.from = {
+        ...baseProps.from,
+        type: "string",
+        pattern: pointerPattern,
+      };
+      required.push("from");
+    }
+    if (needsValue) {
+      properties.value = {
+        ...baseProps.value,
+        $ref: "#/definitions/jsonPatchValue",
+      };
+      required.push("value");
+    }
+    return {
+      type: "object",
+      properties,
+      required,
+      additionalProperties: false,
+      title: patchItems.title,
+      description: patchItems.description,
+    };
+  };
+
+  patchItems.allOf = [
+    {
+      oneOf: [
+        makeBranch("add", true, false, pointerPattern),
+        makeBranch("remove", false, false, nonRootPointerPattern),
+        makeBranch("replace", true, false, pointerPattern),
+        makeBranch("move", false, true, pointerPattern),
+        makeBranch("copy", false, true, pointerPattern),
+        makeBranch("test", true, false, pointerPattern),
+      ],
+    },
+  ];
+  patchSchema.allOf = [
+    {
+      oneOf: [
+        {
+          required: ["path"],
+          properties: { path: { type: "string" } },
+          not: {
+            required: ["pathPattern"],
+            properties: { pathPattern: { type: "string" } },
+          },
+        },
+        {
+          required: ["pathPattern"],
+          properties: { pathPattern: { type: "string" } },
+          not: {
+            required: ["path"],
+            properties: { path: { type: "string" } },
+          },
+        },
+      ],
+    },
+  ];
+}
+
+function moveOperationRequiredIntoAllOf(schema: JsonSchemaNode): void {
+  const operationItems = schema.properties?.operations?.items;
+  const branches = operationItems?.anyOf ?? operationItems?.oneOf ?? [];
+  for (const branch of branches) {
+    if (!Array.isArray(branch.required) || branch.required.length === 0) {
+      continue;
+    }
+    branch.allOf = [
+      ...(branch.allOf ?? []),
+      { required: branch.required },
+    ];
+    delete branch.required;
+  }
+}
+
+export const definitionJsonSchema = z.toJSONSchema(definitionSchema, {
+  target: "draft-07",
+  io: "input",
+});
+
+refineJsonPatchJsonSchema(definitionJsonSchema as unknown as JsonSchemaNode);
+moveOperationRequiredIntoAllOf(definitionJsonSchema as unknown as JsonSchemaNode);
 
 export type RawDefinition = z.infer<typeof definitionSchema>;
 
@@ -763,6 +1242,29 @@ function normalizeOperation(raw: RawOperationLike): BulkOperation {
     const operation: ApplyPatchOperation = { kind: "applyPatch", patch: op.patch, allowPartial: op.allowPartial };
     return operation;
   }
+  if ("jsonPatch" in raw) {
+    const op = raw.jsonPatch;
+    const operation: JsonPatchOperation = {
+      kind: "jsonPatch",
+      path: op.path === null ? null : (tryNormalizeGitPath(op.path) as string),
+      pathPattern: op.pathPattern === null ? null : (tryNormalizeGitPath(op.pathPattern) as string),
+      format: op.format as JsonPatchFormat,
+      documentIndex: op.documentIndex,
+      patches: op.patches.map((entry): JsonPatchEdit => {
+        const edit: JsonPatchEdit = { op: entry.op as JsonPatchOp, path: entry.path };
+        if (entry.from !== undefined) {
+          edit.from = entry.from;
+        }
+        if (entry.value !== undefined) {
+          edit.value = entry.value;
+        }
+        return edit;
+      }),
+      onNoMatch: op.onNoMatch as JsonPatchNoMatchBehavior,
+      patternNoMatch: op.patternNoMatch as PatternMatchBehavior,
+    };
+    return operation;
+  }
   const op = raw.replace;
   const operation: ReplaceOperation = {
     kind: "replace",
@@ -816,6 +1318,10 @@ function extraSemanticIssues(raw: RawDefinition): SemanticIssue[] {
       checkPattern(operation.delete.pathPattern, ["operations", index, "delete", "pathPattern"]);
       return;
     }
+    if ("jsonPatch" in operation) {
+      checkPattern(operation.jsonPatch.pathPattern, ["operations", index, "jsonPatch", "pathPattern"]);
+      return;
+    }
     if (!("replace" in operation)) {
       return;
     }
@@ -851,15 +1357,40 @@ export function parseDefinition(yamlText: string): ParseResult {
 
   if (document.errors.length > 0) {
     const diagnostic = yamlParseDiagnostic(document.errors[0]);
-    return { ok: false, operationCount: 0, issues: [diagnostic.message], diagnostics: [diagnostic] };
+    return {
+      ok: false,
+      operationCount: countYamlOperations(document.contents as Node | null),
+      issues: [diagnostic.message],
+      diagnostics: [diagnostic],
+    };
+  }
+
+  const treeIssue = validateDefinitionYamlTree(
+    document.contents as Node | null,
+    yamlText,
+    [],
+    yamlVersionOfDocument(document),
+  );
+  if (treeIssue) {
+    return {
+      ok: false,
+      operationCount: countYamlOperations(document.contents as Node | null),
+      issues: [treeIssue.message],
+      diagnostics: [treeIssue],
+    };
   }
 
   let parsed: unknown;
   try {
-    parsed = document.toJS({ maxAliasCount: 100 });
+    parsed = convertParsedYamlValue(document.toJS({ mapAsMap: true, maxAliasCount: 100 }));
   } catch (err) {
     const diagnostic = yamlParseDiagnostic(err);
-    return { ok: false, operationCount: 0, issues: [diagnostic.message], diagnostics: [diagnostic] };
+    return {
+      ok: false,
+      operationCount: countYamlOperations(document.contents as Node | null),
+      issues: [diagnostic.message],
+      diagnostics: [diagnostic],
+    };
   }
 
   if (parsed === null || parsed === undefined) {

@@ -12,6 +12,7 @@ import {
 } from "../types";
 import { VirtualWorkspace, WorkspaceFile } from "./workspace";
 import { applyGitPatch } from "./gitPatch";
+import { applyJsonPatchToFile } from "./jsonPatch";
 import { isInTree, matchesPathPattern, normalizeGitPath, treePathsOverlap } from "./pathUtils";
 
 export interface OperationContext {
@@ -186,13 +187,26 @@ function fanOut(
   }
 
   if (applied.length === 0 && warned.length === 0) {
+    const skipped = perPath.filter(
+      (candidate) =>
+        candidate.severity === "noop" &&
+        (candidate.message.includes("JSON patch skipped.") || candidate.message.endsWith("Skipped.")),
+    ).length;
+    let message = `Pattern "${pattern}" matched ${matched.length} file(s); every one is already satisfied.`;
+    if (skipped === matched.length) {
+      message = `Pattern "${pattern}" matched ${matched.length} file(s); every file was skipped.`;
+    } else if (skipped > 0) {
+      message = `Pattern "${pattern}" matched ${matched.length} file(s); ${skipped} skipped and ${
+        matched.length - skipped
+      } already satisfied.`;
+    }
     return {
       index,
       kind,
       path: pattern,
       matchedPaths: matched,
       severity: "noop",
-      message: `Pattern "${pattern}" matched ${matched.length} file(s); every one is already satisfied.`,
+      message,
     };
   }
 
@@ -449,6 +463,14 @@ export function applyOperation(
     }
     case "applyPatch":
       return applyGitPatch(workspace, op, index, context.limits);
+    case "jsonPatch": {
+      if (op.pathPattern) {
+        return fanOut(workspace, index, op.kind, op.pathPattern, op.patternNoMatch ?? "skip", context.limits, (path) =>
+          applyJsonPatchToFile(workspace, op, index, path, context.limits),
+        );
+      }
+      return applyJsonPatchToFile(workspace, op, index, normalizeGitPath(op.path ?? ""), context.limits);
+    }
     case "delete": {
       if (op.pathPattern) {
         return fanOut(workspace, index, op.kind, op.pathPattern, op.patternNoMatch ?? "skip", context.limits, (path) =>

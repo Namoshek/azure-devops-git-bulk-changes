@@ -1,0 +1,36 @@
+writeMode: pullRequest
+commitMessage: "Update deployment configuration with JSON patches"
+pullRequest:
+  branchName: json-patch-config
+  title: "Update deployment configuration with JSON patches"
+  description: "Applies RFC 6902 JSON patches to deployment YAML and JSON settings."
+  draft: true
+  autoMerge: false
+operations:
+  - jsonPatch:
+      path: /deploy/base/deployment.yaml
+      onNoMatch: skip
+      patches:
+        - op: test
+          path: /kind
+          value: Deployment
+        - op: replace
+          path: /spec/replicas
+          value: 4
+        - op: add
+          path: /spec/template/spec/containers/0/env/-
+          value:
+            name: APP_ENV
+            value: production
+  - jsonPatch:
+      pathPattern: "/config/**/*.json"
+      onNoMatch: skip
+      patches:
+        - op: replace
+          path: /logging/level
+          value: info
+        - op: add
+          path: /features/newFeature
+          value: true
+        - op: remove
+          path: /legacyEndpoint

@@ -1,8 +1,10 @@
+import Ajv from "ajv";
 import { definitionJsonSchema, parseDefinition } from "../src/domain/schema";
 
 interface JsonSchemaView {
   $schema?: string;
   additionalProperties?: boolean;
+  allOf?: JsonSchemaView[];
   anyOf?: JsonSchemaView[];
   description?: string;
   enum?: unknown[];
@@ -44,6 +46,21 @@ describe("parseDefinition", () => {
     expect(addContentSchema?.properties?.position?.title).toBe("Insertion point");
     expect(addContentSchema?.properties?.position?.description).toContain("Where the content is inserted");
     expect(addContentSchema?.properties?.onFileMissing?.enum).toEqual(["error", "skip", "createIfMissing"]);
+  });
+
+  it("keeps required operation keys in allOf to avoid duplicate Monaco parent suggestions", () => {
+    const schema = JSON.parse(JSON.stringify(definitionJsonSchema)) as JsonSchemaView & {
+      allOf?: { required?: string[] }[];
+    };
+    const branches = schema.properties?.operations?.items?.anyOf ?? [];
+    expect(branches.length).toBeGreaterThan(0);
+    for (const branch of branches) {
+      expect(branch.required).toBeUndefined();
+      expect(branch.allOf?.some((entry) => Array.isArray(entry.required) && entry.required.length === 1)).toBe(true);
+    }
+    const addBranch = branches.find((branch) => branch.properties?.add);
+    expect(addBranch?.allOf?.[0]?.required).toEqual(["add"]);
+    expect(addBranch?.properties?.add?.properties?.path).toBeDefined();
   });
 
   it("accepts a minimal add definition and applies defaults", () => {
@@ -662,6 +679,314 @@ operations:
     expect(op.kind).toBe("add");
     if (op.kind === "add") {
       expect(op.content).toBe("line one\nline two\n");
+    }
+  });
+
+  it("rejects root removal during definition parsing", () => {
+    const result = parseDefinition(`
+operations:
+  - jsonPatch:
+      path: /config.json
+      patches:
+        - op: remove
+          path: ""
+`);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.issues.join(" ")).toContain("root");
+    }
+  });
+
+  it("emits accurate JSON Schema validation for jsonPatch definitions", () => {
+    const ajv = new Ajv({ allErrors: true });
+    const validate = ajv.compile(
+      JSON.parse(JSON.stringify(definitionJsonSchema)) as object,
+    ) as (definition: unknown) => boolean;
+    const withPatches = (patches: unknown[], extra: Record<string, unknown> = {}) => ({
+      operations: [{ jsonPatch: { path: "/config.json", patches, ...extra } }],
+    });
+    const validCases = [
+      withPatches([{ op: "add", path: "/a", value: 1 }]),
+      withPatches([{ op: "replace", path: "", value: { a: [1, true, null] } }]),
+      withPatches([{ op: "test", path: "/a~1b/~0c", value: "x" }]),
+      withPatches([{ op: "remove", path: "/a" }]),
+      withPatches([{ op: "move", from: "/a", path: "/b" }]),
+      withPatches([{ op: "copy", from: "", path: "/b" }]),
+      withPatches([{ op: "test", path: "", value: 1 }], {
+        path: null,
+        pathPattern: "/config/**/*.yaml",
+      }),
+    ];
+    for (const definition of validCases) {
+      expect(validate(definition)).toBe(true);
+    }
+
+    const invalidCases = [
+      withPatches([{ op: "add", path: "/a" }]),
+      withPatches([{ op: "replace", path: "/a" }]),
+      withPatches([{ op: "test", path: "/a" }]),
+      withPatches([{ op: "move", path: "/b" }]),
+      withPatches([{ op: "copy", path: "/b" }]),
+      withPatches([{ op: "remove", path: "" }]),
+      withPatches([{ op: "remove", path: "/a", value: 1 }]),
+      withPatches([{ op: "move", from: "/a", path: "/b", value: 1 }]),
+      withPatches([{ op: "add", from: "/a", path: "/b", value: 1 }]),
+      withPatches([{ op: "add", path: "a", value: 1 }]),
+      withPatches([{ op: "add", path: "/a~2b", value: 1 }]),
+      withPatches([{ op: "add", path: "/a", value: () => 1 }]),
+      withPatches([{ op: "add", path: "/a", value: 1, extra: true }]),
+      withPatches([{ op: "unknown", path: "/a", value: 1 }]),
+      withPatches([]),
+      {
+        operations: [
+          {
+            jsonPatch: {
+              path: "/config.json",
+              pathPattern: "/**/*.json",
+              patches: [{ op: "remove", path: "/a" }],
+            },
+          },
+        ],
+      },
+      {
+        operations: [
+          {
+            jsonPatch: {
+              patches: [{ op: "remove", path: "/a" }],
+            },
+          },
+        ],
+      },
+    ];
+    for (const definition of invalidCases) {
+      expect(validate(definition)).toBe(false);
+    }
+  });
+
+  it("exposes jsonPatch metadata in the JSON schema", () => {
+    const schema = JSON.parse(JSON.stringify(definitionJsonSchema)) as JsonSchemaView;
+    const branches = schema.properties?.operations?.items?.anyOf ?? schema.properties?.operations?.items?.oneOf ?? [];
+    const jsonPatch = branches.find((branch) => branch.properties?.jsonPatch);
+    const jsonPatchSchema = jsonPatch?.properties?.jsonPatch;
+
+    expect(jsonPatch?.additionalProperties).toBe(false);
+    expect(jsonPatchSchema?.title).toBe("Apply JSON patches");
+    expect(jsonPatchSchema?.properties?.format?.enum).toEqual(["auto", "json", "yaml"]);
+    expect(jsonPatchSchema?.properties?.onNoMatch?.enum).toEqual(["error", "skip"]);
+    expect(jsonPatchSchema?.properties?.patches?.title).toBe("Patch operations");
+  });
+
+  it("maps jsonPatch with its defaults and every RFC 6902 operation", () => {
+    const definition = valid(`
+operations:
+  - jsonPatch:
+      path: /config/appsettings.json
+      patches:
+        - op: test
+          path: /schemaVersion
+          value: 2
+        - op: replace
+          path: /Logging/LogLevel/Default
+          value: Information
+        - op: add
+          path: /FeatureManagement/NewFeature
+          value:
+            Enabled: true
+        - op: remove
+          path: /ConnectionStrings/Legacy
+        - op: move
+          from: /Old
+          path: /New
+        - op: copy
+          from: /New
+          path: /Copy
+`);
+
+    expect(definition.operations[0]).toEqual({
+      kind: "jsonPatch",
+      path: "/config/appsettings.json",
+      pathPattern: null,
+      format: "auto",
+      documentIndex: null,
+      onNoMatch: "error",
+      patternNoMatch: "skip",
+      patches: [
+        { op: "test", path: "/schemaVersion", value: 2 },
+        { op: "replace", path: "/Logging/LogLevel/Default", value: "Information" },
+        { op: "add", path: "/FeatureManagement/NewFeature", value: { Enabled: true } },
+        { op: "remove", path: "/ConnectionStrings/Legacy" },
+        { op: "move", from: "/Old", path: "/New" },
+        { op: "copy", from: "/New", path: "/Copy" },
+      ],
+    });
+  });
+
+  it("maps jsonPatch pathPattern and YAML options", () => {
+    const definition = valid(`
+operations:
+  - jsonPatch:
+      pathPattern: "/deploy/**/*.yaml"
+      format: yaml
+      documentIndex: 1
+      onNoMatch: skip
+      patternNoMatch: error
+      patches:
+        - op: replace
+          path: /spec/replicas
+          value: 4
+`);
+
+    expect(definition.operations[0]).toMatchObject({
+      kind: "jsonPatch",
+      path: null,
+      pathPattern: "/deploy/**/*.yaml",
+      format: "yaml",
+      documentIndex: 1,
+      onNoMatch: "skip",
+      patternNoMatch: "error",
+    });
+  });
+
+  it("allows the document root pointer for jsonPatch", () => {
+    const definition = valid(`
+operations:
+  - jsonPatch:
+      path: /config.json
+      patches:
+        - op: replace
+          path: ""
+          value:
+            enabled: true
+`);
+    const operation = definition.operations[0];
+    if (operation.kind === "jsonPatch") {
+      expect(operation.patches[0]).toEqual({
+        op: "replace",
+        path: "",
+        value: { enabled: true },
+      });
+    } else {
+      throw new Error("expected a jsonPatch operation");
+    }
+  });
+
+  it.each([
+    ["replace without value", "op: replace\npath: /a"],
+    ["add without value", "op: add\npath: /a"],
+    ["test without value", "op: test\npath: /a"],
+    ["move without from", "op: move\npath: /a"],
+    ["copy without from", "op: copy\npath: /a"],
+    ["remove with value", "op: remove\npath: /a\nvalue: 1"],
+    ["replace with from", "op: replace\npath: /a\nfrom: /b\nvalue: 1"],
+    ["unknown op", "op: merge\npath: /a"],
+  ])("rejects a jsonPatch operation with %s", (_label, patch) => {
+    const result = parseDefinition(`
+operations:
+  - jsonPatch:
+      path: /config.json
+      patches:
+        - ${patch.replace(/\n/g, "\n          ")}
+`);
+    expect(result.ok).toBe(false);
+  });
+
+  it.each([
+    ["a pointer that does not start with a slash", "a/b"],
+    ["an invalid tilde escape", "/a/~2"],
+  ])("rejects a jsonPatch path with %s", (_label, path) => {
+    const result = parseDefinition(`
+operations:
+  - jsonPatch:
+      path: /config.json
+      patches:
+        - op: remove
+          path: "${path}"
+`);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.issues.join(" ")).toContain("path");
+    }
+  });
+
+  it("rejects an empty jsonPatch operation list", () => {
+    const result = parseDefinition(`
+operations:
+  - jsonPatch:
+      path: /config.json
+      patches: []
+`);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.issues.join(" ")).toContain("at least one patch");
+    }
+  });
+
+  it("rejects non-JSON values in a jsonPatch", () => {
+    const result = parseDefinition(`
+operations:
+  - jsonPatch:
+      path: /config.json
+      patches:
+        - op: replace
+          path: /a
+          value: .nan
+`);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.issues.join(" ")).toContain("JSON-compatible");
+    }
+  });
+
+  it("rejects invalid jsonPatch format, index and target combinations", () => {
+    const invalidFormat = parseDefinition(`
+operations:
+  - jsonPatch:
+      path: /config.json
+      format: toml
+      patches:
+        - op: remove
+          path: /a
+`);
+    expect(invalidFormat.ok).toBe(false);
+
+    const negativeIndex = parseDefinition(`
+operations:
+  - jsonPatch:
+      path: /config.yaml
+      documentIndex: -1
+      patches:
+        - op: remove
+          path: /a
+`);
+    expect(negativeIndex.ok).toBe(false);
+
+    const bothTargets = parseDefinition(`
+operations:
+  - jsonPatch:
+      path: /config.yaml
+      pathPattern: "/config/*.yaml"
+      patches:
+        - op: remove
+          path: /a
+`);
+    expect(bothTargets.ok).toBe(false);
+    if (!bothTargets.ok) {
+      expect(bothTargets.issues.join(" ")).toContain("exactly one of");
+    }
+  });
+
+  it("rejects an invalid jsonPatch pathPattern in semantic validation", () => {
+    const result = parseDefinition(`
+operations:
+  - jsonPatch:
+      pathPattern: "/deploy/[unterminated.yaml"
+      patches:
+        - op: remove
+          path: /a
+`);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.issues.join(" ")).toContain("not a valid pattern");
     }
   });
 });

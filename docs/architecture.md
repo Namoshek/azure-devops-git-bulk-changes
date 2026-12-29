@@ -17,14 +17,14 @@ flowchart LR
 
 - The YAML document is the single source of truth: write mode, target branch, commit message and pull-request settings all live in it.
 - A `writeMode` of `pullRequest` (the default) opens a PR into the target branch; `directCommit` pushes straight to it when selected.
-- Multiple operation kinds: `add`, `addContent`, `applyPatch`, `delete`, `rename`, `replace`, each with specialized behavioral switches (missing file, no match, idempotency, recursion).
+- Multiple operation kinds: `add`, `addContent`, `applyPatch`, `delete`, `jsonPatch`, `rename`, `replace`, each with specialized behavioral switches (missing file, no match, idempotency, recursion).
 - Parsing and validation happen once, on every edit: unknown keys are rejected, defaults are filled in, and paths, branch names and patches are checked before anything runs. An invalid definition is never applied.
 
 ## 2. Calculating the changes
 
 For each repository, planning is a read-only round trip:
 
-1. **Collect the touched paths:** The definition yields the literal paths its operations name; the paths inside a `applyPatch` are read out of the patch itself. Top-level directories are added too, so one definition can target a file that only some repositories contain.
+1. **Collect the touched paths:** The definition yields the literal paths its operations name; the paths inside an `applyPatch` are read out of the patch itself. Top-level directories are added too, so one definition can target a file that only some repositories contain.
 2. **Read the base state:** Resolve the target branch to a commit, then fetch only the touched paths at that exact commit. Binary or oversized files are kept as placeholders, not errors.
 3. **Apply the operations in memory:** The repository subset is loaded into a virtual workspace and each operation mutates it in order, producing one per-operation result (`applied` / `noop` / `warning` / `error`).
 4. **Compare against the base commit:** The final workspace is diffed against what was read, yielding the desired changes (`add` / `edit` / `delete` / `rename`). Unchanged files yield nothing, so re-running an idempotent definition is a no-op.

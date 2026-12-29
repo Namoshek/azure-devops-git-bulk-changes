@@ -47,6 +47,7 @@ export function collectSourcePaths(
         break;
       case "addContent":
       case "replace":
+      case "jsonPatch":
       case "delete": {
         if (op.pathPattern) {
           paths.push({ kind: "pattern", path: op.pathPattern, maxEntries: DEFAULT_GLOB_SCAN_LIMIT });

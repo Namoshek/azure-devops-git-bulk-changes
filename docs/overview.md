@@ -18,13 +18,14 @@ The extension adds a page to the collection settings that lets any user of the o
 | `add`        | Create a file; optionally only when it is missing.                                                                                                                                                                               |
 | `addContent` | Insert text at the `start`, the `end` or a `lineNumber` of an existing file.                                                                                                                                                     |
 | `applyPatch` | Apply a unified Git patch across one or more text files. With `allowPartial: true`, files the patch cannot apply to are skipped; the operation only fails when no file would change.                                             |
+| `jsonPatch`  | Apply ordered RFC 6902 JSON Patch operations (`add`, `remove`, `replace`, `move`, `copy`, `test`) to a JSON or YAML file, or every file selected by `pathPattern`. Only addressed values are rewritten, preserving unaffected lines, comments, indentation and key order. |
 | `delete`     | Remove a file, or a whole directory with `recursive: true`; can ignore missing ones. With `pathPattern`, deletes every file the pattern matches.                                                                                 |
 | `rename`     | Rename or move one file (content is carried over). With `recursive: true`, move every tracked file under `from` to the corresponding path under `to`; destination tree must be empty, roots must not overlap, up to 1,000 files. |
 | `replace`    | Replace literal text by default. With `useRegex: true`, `find` is a JavaScript regex, `$1` or `$<name>` in `replace` reference capture groups, and all matches are replaced (`g` is added automatically).                        |
 
 #### Path & Pattern Matching
 
-Besides the `path` parameter that is exact and case-sensitive, some operations offer a `pathPattern` as alternative (`addContent`, `delete` and `replace`). Those path patterns accept a glob-style pattern (`*` matches inside one path segment, `**` spans directories, `?` one character, `[a-z]` a class), so one operation can fan out over every matching file in a repository.
+Besides the `path` parameter that is exact and case-sensitive, some operations offer a `pathPattern` as alternative (`addContent`, `delete`, `jsonPatch` and `replace`). Those path patterns accept a glob-style pattern (`*` matches inside one path segment, `**` spans directories, `?` one character, `[a-z]` a class), so one operation can fan out over every matching file in a repository.
 
 Patterns resolve against the repository at the pinned commit. The Azure DevOps REST API has no pattern support, so matching is done client-side against a listing scoped to the pattern's literal prefix. Due to technical constraints, this operation is limited to a maximum of 500 matched files and will throw an error when a pattern matches more files.
 
@@ -35,6 +36,47 @@ Exact paths and patterns cannot both be given at the same time, because that wou
 #### Other Constraints
 
 Binary patches and file-mode changes are always rejected; with `applyPatch.allowPartial: true`, hunks that do not match the current file content only skip that file, and the operation fails only when every file of the patch would be skipped (zero actual changes). A file that cannot be read as text (binary, too large) is skipped with a reason instead of being mangled.
+
+#### JSON patches
+
+`jsonPatch` applies an ordered list of RFC 6902 operations to JSON and YAML files. The target file is selected with `path` or `pathPattern`; `format: auto` detects `.json` as JSON and `.yaml` or `.yml` as YAML, while `format: json` or `format: yaml` handles other extensions. Use `documentIndex` (zero-based) to select one document in a multi-document YAML file; a multi-document file without `documentIndex` is a mismatch.
+
+The patch operates on values addressed by RFC 6901 JSON Pointers (`~1` represents `/`, `~0` represents `~`) and rewrites only the affected source ranges. Unaffected lines, comments, indentation, line endings, quoting and key order stay unchanged. A `test` operation acts as a guard: it verifies the existing value before later operations run. The empty pointer `""` addresses the document root for `add`, `replace`, `test`, `move` and `copy`; removing the root is not supported and is rejected during definition validation, because a bulk edit cannot leave a file without a document. All operations in one file are atomic; `onNoMatch: skip` leaves the file untouched when a file is missing, a path does not exist, an array index is out of bounds or a `test` fails. Malformed JSON/YAML documents remain errors. Multi-document YAML supports `documentIndex`; patches do not modify YAML anchors, aliases or explicitly tagged values, and merge keys (`<<`) are not expanded when resolving paths. YAML mappings must use scalar keys whose string forms are unique, patch values in the definition must be JSON-compatible with exactly representable numbers, and `copy`/`move` reject numbers that cannot be represented exactly as IEEE-754 doubles.
+
+```yaml
+operations:
+  - jsonPatch:
+      path: /deploy/base/deployment.yaml
+      onNoMatch: skip
+      patches:
+        - op: test
+          path: /kind
+          value: Deployment
+        - op: replace
+          path: /spec/replicas
+          value: 4
+        - op: add
+          path: /spec/template/spec/containers/0/env/-
+          value:
+            name: APP_ENV
+            value: production
+        - op: add
+          path: /metadata/labels/app.kubernetes.io~1version
+          value: "1.21.0"
+        - op: remove
+          path: /metadata/labels/deprecated
+
+  - jsonPatch:
+      pathPattern: "/config/**/*.json"
+      onNoMatch: skip
+      patches:
+        - op: replace
+          path: /logging/level
+          value: info
+        - op: add
+          path: /features/newFeature
+          value: true
+```
 
 ### Write modes
 
