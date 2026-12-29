@@ -13,6 +13,7 @@ import {
   isNumberTokenExactlyRepresentable,
   isPlainObject,
   numberTokenEqualsValue,
+  orderedJsonPropertyNames,
   parseArrayIndex,
   parseJsonPointer,
   setJsonPropertyOrder,
@@ -440,6 +441,153 @@ function containsUnsafeYamlControl(value: string): boolean {
     }
   }
   return false;
+}
+
+function isNonEmptyPlainObject(value: unknown): value is Record<string, unknown> {
+  return isPlainObject(value) && orderedJsonPropertyNames(value).length > 0;
+}
+
+function isBlockYamlValue(value: unknown): boolean {
+  return isNonEmptyPlainObject(value);
+}
+
+function detectYamlIndentUnit(text: string, root: Node): string {
+  let indentUnit: string | null = null;
+  const consider = (parentOffset: number, childOffset: number): void => {
+    if (indentUnit !== null) {
+      return;
+    }
+    const parentLineStart = lineStartIndex(text, parentOffset);
+    const childLineStart = lineStartIndex(text, childOffset);
+    const childPrefix = text.slice(childLineStart, childOffset);
+    if (!/^ +$/.test(childPrefix)) {
+      return;
+    }
+    const delta = childOffset - childLineStart - (parentOffset - parentLineStart);
+    if (delta > 0 && delta <= 16) {
+      indentUnit = " ".repeat(delta);
+    }
+  };
+  const visit = (node: Node): void => {
+    if (indentUnit !== null) {
+      return;
+    }
+    if (node instanceof YAMLMap) {
+      if (node.flow === true) {
+        return;
+      }
+      for (const pair of node.items as Pair<unknown, unknown>[]) {
+        const key = pair.key;
+        if (!(key instanceof Scalar)) {
+          continue;
+        }
+        const keyOffset = rangeOf(key)[0];
+        const value = pair.value;
+        if (value instanceof YAMLMap) {
+          if (value.flow !== true) {
+            const firstKey = value.items[0]?.key;
+            if (firstKey instanceof Scalar) {
+              consider(keyOffset, rangeOf(firstKey)[0]);
+            }
+          }
+          visit(value);
+        } else if (value instanceof YAMLSeq) {
+          if (value.flow !== true && value.items.length > 0) {
+            consider(keyOffset, rangeOf(value)[0]);
+          }
+          visit(value);
+        }
+        if (indentUnit !== null) {
+          return;
+        }
+      }
+      return;
+    }
+    if (node instanceof YAMLSeq) {
+      if (node.flow === true) {
+        return;
+      }
+      for (const item of node.items as unknown[]) {
+        if (item instanceof YAMLMap || item instanceof YAMLSeq) {
+          visit(item);
+          if (indentUnit !== null) {
+            return;
+          }
+        }
+      }
+    }
+  };
+  visit(root);
+  return indentUnit ?? "  ";
+}
+
+function renderYamlMapEntryLines(
+  key: string,
+  value: unknown,
+  keyPrefix: string,
+  continuationIndent: string,
+  indentUnit: string,
+): string[] {
+  const keyText = formatYamlKey(key);
+  if (isNonEmptyPlainObject(value)) {
+    const lines = [`${keyPrefix}${keyText}:`];
+    const childIndent = continuationIndent + indentUnit;
+    for (const childKey of orderedJsonPropertyNames(value)) {
+      lines.push(
+        ...renderYamlMapEntryLines(
+          childKey,
+          value[childKey],
+          childIndent,
+          childIndent,
+          indentUnit,
+        ),
+      );
+    }
+    return lines;
+  }
+  if (Array.isArray(value) && value.length > 0) {
+    const lines = [`${keyPrefix}${keyText}:`];
+    const childIndent = continuationIndent + indentUnit;
+    for (const item of value) {
+      lines.push(...renderYamlSeqItemLines(item, childIndent, indentUnit));
+    }
+    return lines;
+  }
+  return [`${keyPrefix}${keyText}: ${renderYamlInline(value)}`];
+}
+
+function renderYamlSeqItemLines(
+  value: unknown,
+  indent: string,
+  indentUnit: string,
+): string[] {
+  const prefix = `${indent}- `;
+  if (isNonEmptyPlainObject(value)) {
+    const continuation = prefix.replace("-", " ");
+    const lines: string[] = [];
+    const keys = orderedJsonPropertyNames(value);
+    keys.forEach((key, index) => {
+      const keyPrefix = index === 0 ? prefix : continuation;
+      lines.push(
+        ...renderYamlMapEntryLines(
+          key,
+          value[key],
+          keyPrefix,
+          continuation,
+          indentUnit,
+        ),
+      );
+    });
+    return lines;
+  }
+  if (Array.isArray(value) && value.length > 0) {
+    const childIndent = indent + indentUnit;
+    return [
+      prefix.trimEnd(),
+      ...value.flatMap((item) => renderYamlSeqItemLines(item, childIndent, indentUnit)),
+    ];
+  }
+  return [`${prefix}${renderYamlInline(value)}`];
 }
 
 function renderYamlInline(value: unknown, options: { style?: string; flow?: boolean } = {}): string {
@@ -1067,24 +1215,30 @@ function addYamlSeqItem(
   seq: YAMLSeq,
   index: number,
   value: unknown,
-  eolFallback?: string | null,
+  eolFallback: string | null | undefined,
+  indentUnit: string,
 ): string {
   if (seq.flow === true) {
     return flowSeqAdd(text, seq, index, value);
   }
+  const eol = resolveEol(text, eolFallback);
   const inline = renderYamlInline(value);
   const prefix = sequenceItemPrefix(text, seq);
+  const itemIndent = prefix.replace(/-[ \t]*$/, "");
+  const blockLines = isBlockYamlValue(value)
+    ? renderYamlSeqItemLines(value, itemIndent, indentUnit)
+    : null;
+  const itemText = blockLines ? blockLines.join(eol) : `${prefix}${inline}`;
   const items = seq.items as Node[];
   if (index === items.length) {
     const last = items[items.length - 1];
     const end = rangeOf(last)[2];
-    return insertYamlBlockLine(text, end, `${prefix}${inline}`, eolFallback);
+    return insertYamlBlockLine(text, end, itemText, eolFallback);
   }
   const targetRange = rangeOf(items[index]);
   const targetContentLineStart = lineStartIndex(text, targetRange[0]);
   const targetLinePrefix = text.slice(targetContentLineStart, targetRange[0]);
   const nestedOuterPrefix = index === 0 && (targetLinePrefix.match(/-/g)?.length ?? 0) > 1;
-  const eol = resolveEol(text, eolFallback);
   if (nestedOuterPrefix) {
     const targetNode = items[index];
     assertEditableNode(targetNode);
@@ -1101,7 +1255,14 @@ function addYamlSeqItem(
       const outerDashLine = text.slice(0, rangeOf(seq)[0]).trimEnd();
       const contentEnd = Math.max(targetRange[1], targetRange[2]);
       const originalContent = text.slice(targetRange[0], contentEnd);
-      return `${outerDashLine}${eol}${prefix}${inline}${eol}${prefix}${originalContent}${text.slice(contentEnd)}`;
+      return `${outerDashLine}${eol}${itemText}${eol}${prefix}${originalContent}${text.slice(contentEnd)}`;
+    }
+    if (blockLines) {
+      const firstLine = blockLines[0].startsWith(prefix)
+        ? blockLines[0].slice(prefix.length)
+        : blockLines[0].trimStart();
+      const lines = [firstLine, ...blockLines.slice(1)];
+      return `${text.slice(0, targetRange[0])}${lines.join(eol)}${eol}${prefix}${text.slice(targetRange[0])}`;
     }
     return `${text.slice(0, targetRange[0])}${inline}${eol}${prefix}${text.slice(targetRange[0])}`;
   }
@@ -1126,11 +1287,20 @@ function addYamlSeqItem(
       const middle = text.slice(sharedLineEnd, targetContentLineStart);
       const originalContent = text.slice(targetRange[0], contentEnd);
       if (targetDashLineStart === 0 && text.startsWith("\uFEFF")) {
-        const eol = resolveEol(text, eolFallback);
         const outerDashLine = `${outerPrefix.trimEnd()}${remainder}`;
-        return `${text.slice(0, targetDashLineStart)}${outerDashLine}${eol}${innerPrefix}${inline}${eol}${middle}${innerPrefix}${originalContent}${text.slice(contentEnd)}`;
+        const inserted = blockLines ? blockLines.join(eol) : `${innerPrefix}${inline}`;
+        return `${text.slice(0, targetDashLineStart)}${outerDashLine}${eol}${inserted}${eol}${middle}${innerPrefix}${originalContent}${text.slice(contentEnd)}`;
       }
-      const eol = resolveEol(text, eolFallback);
+      if (blockLines) {
+        const firstLine = blockLines[0].startsWith(innerPrefix)
+          ? blockLines[0].slice(innerPrefix.length)
+          : blockLines[0].trimStart();
+        const continuation = blockLines.slice(1);
+        const newSharedLine = `${outerPrefix}- ${firstLine}${remainder}${sharedLineHasNewline || continuation.length > 0 ? eol : ""}`;
+        const continuationText =
+          continuation.length > 0 ? `${continuation.join(eol)}${eol}` : "";
+        return `${text.slice(0, targetDashLineStart)}${newSharedLine}${continuationText}${middle}${innerPrefix}${originalContent}${text.slice(contentEnd)}`;
+      }
       const newSharedLine = `${outerPrefix}- ${inline}${remainder}${sharedLineHasNewline ? eol : ""}`;
       return `${text.slice(0, targetDashLineStart)}${newSharedLine}${middle}${innerPrefix}${originalContent}${text.slice(contentEnd)}`;
     }
@@ -1139,7 +1309,7 @@ function addYamlSeqItem(
   if (targetLineStart === 0 && text.startsWith("\uFEFF")) {
     targetLineStart = 1;
   }
-  return `${text.slice(0, targetLineStart)}${prefix}${inline}${eol}${text.slice(targetLineStart)}`;
+  return `${text.slice(0, targetLineStart)}${itemText}${eol}${text.slice(targetLineStart)}`;
 }
 
 function replaceYamlRootValue(
@@ -1187,7 +1357,14 @@ function addYamlValue(
   }
   if (parent instanceof YAMLSeq) {
     const index = parseArrayIndex(last, parent.items.length, true);
-    return addYamlSeqItem(text, parent, index, value, eolFallback);
+    return addYamlSeqItem(
+      text,
+      parent,
+      index,
+      value,
+      eolFallback,
+      detectYamlIndentUnit(text, root),
+    );
   }
   throw new JsonPatchUnsupportedError(
     `Cannot add ${formatJsonPointer(segments)} because its parent is not an object or array.`,

@@ -379,10 +379,221 @@ describe("jsonPatch on YAML files", () => {
     ]);
 
     expect(ws.get("/config.yaml")?.content).toBe(`items:
-  - {"name":"b","value":2}
+  - name: b
+    value: 2
   - name: c
     value: 3
 `);
+  });
+
+  it("appends an object to a block sequence as a block mapping", () => {
+    const content = `steps:
+  - script: echo 'Hello, world from backend!'
+    displayName: 'Hello'
+  - script: echo second
+    displayName: Second
+`;
+    for (const format of ["auto", "yaml"] as const) {
+      const { ws, result } = applyTo(
+        [file("/pipelines/ci.yml", content)],
+        "/pipelines/ci.yml",
+        [
+          {
+            op: "add",
+            path: "/steps/-",
+            value: {
+              script: "echo 'Hello World!'",
+              displayName: "Shoult it out loud",
+            },
+          },
+        ],
+        { format },
+      );
+
+      expect(result.severity).toBe("applied");
+      expect(ws.get("/pipelines/ci.yml")?.content).toBe(
+        `steps:
+  - script: echo 'Hello, world from backend!'
+    displayName: 'Hello'
+  - script: echo second
+    displayName: Second
+  - script: echo 'Hello World!'
+    displayName: Shoult it out loud
+`,
+      );
+    }
+  });
+
+  it("inserts arrays before compact and shared-dash nested sequence items", () => {
+    const cases = [
+      {
+        input: "matrix:\n  - - a\n    - b\n",
+        path: "/matrix/0/0",
+        expected: "matrix:\n  - - [1,2]\n    - a\n    - b\n",
+        value: { matrix: [[[1, 2], "a", "b"]] },
+      },
+      {
+        input: "matrix:\r\n  - - a\r\n    - b\r\n",
+        path: "/matrix/0/0",
+        expected: "matrix:\r\n  - - [1,2]\r\n    - a\r\n    - b\r\n",
+        value: { matrix: [[[1, 2], "a", "b"]] },
+      },
+      {
+        input: "- -\n    a\n  - b\n- c\n",
+        path: "/0/0",
+        expected: "- - [1,2]\n  - a\n  - b\n- c\n",
+        value: [[[1, 2], "a", "b"], "c"],
+      },
+      {
+        input: "\uFEFF- -\n    a\n  - b\n",
+        path: "/0/0",
+        expected: "\uFEFF-\n  - [1,2]\n  - a\n  - b\n",
+        value: [[[1, 2], "a", "b"]],
+      },
+      {
+        input: "\uFEFF- -\r\n    a\r\n  - b\r\n",
+        path: "/0/0",
+        expected: "\uFEFF-\r\n  - [1,2]\r\n  - a\r\n  - b\r\n",
+        value: [[[1, 2], "a", "b"]],
+      },
+    ];
+    for (const { input, path: pointer, expected, value } of cases) {
+      const { ws, result } = applyTo(
+        [file("/config.yaml", input)],
+        "/config.yaml",
+        [{ op: "add", path: pointer, value: [1, 2] }],
+      );
+      expect(result.severity).toBe("applied");
+      const output = ws.get("/config.yaml")?.content ?? "";
+      expect(output).toBe(expected);
+      const parsed = parseDocument(output.replace(/^\uFEFF/, ""), { prettyErrors: false });
+      expect(parsed.errors).toHaveLength(0);
+      expect(parsed.toJS()).toEqual(value);
+    }
+  });
+
+  it("renders nested objects and arrays in added block sequence items", () => {
+    const content = `steps:
+  - name: first
+`;
+    const { ws, result } = applyTo(
+      [file("/config.yaml", content)],
+      "/config.yaml",
+      [
+        {
+          op: "add",
+          path: "/steps/-",
+          value: {
+            name: "second",
+            env: { APP_ENV: "production", DEBUG: "false" },
+            ports: [80, 443],
+            tests: [{ name: "unit", command: "npm test" }],
+            emptyMap: {},
+            emptyList: [],
+          },
+        },
+      ],
+    );
+
+    expect(result.severity).toBe("applied");
+    const output = ws.get("/config.yaml")?.content ?? "";
+    expect(output).toBe(
+      `steps:
+  - name: first
+  - name: second
+    env:
+      APP_ENV: production
+      DEBUG: "false"
+    ports:
+      - 80
+      - 443
+    tests:
+      - name: unit
+        command: npm test
+    emptyMap: {}
+    emptyList: []
+`,
+    );
+    expect(parseDocument(output, { prettyErrors: false }).errors).toHaveLength(0);
+  });
+
+  it("derives block indentation from structural YAML lines", () => {
+    const cases = [
+      {
+        name: "tab in comment before sequence",
+        input: "steps:\n\t# keep\n  - name: first\n",
+        expected:
+          "steps:\n\t# keep\n  - name: first\n  - name: second\n    env:\n      X: \"y\"\n",
+        value: {
+          steps: [
+            { name: "first" },
+            { name: "second", env: { X: "y" } },
+          ],
+        },
+      },
+      {
+        name: "tab inside block scalar content",
+        input: "script: |\n  \tfoo\nsteps:\n  - name: first\n",
+        expected:
+          "script: |\n  \tfoo\nsteps:\n  - name: first\n  - name: second\n    env:\n      X: \"y\"\n",
+        value: {
+          script: "\tfoo\n",
+          steps: [
+            { name: "first" },
+            { name: "second", env: { X: "y" } },
+          ],
+        },
+      },
+      {
+        name: "four-space indentation",
+        input: "steps:\n    - name: first\n",
+        expected:
+          "steps:\n    - name: first\n    - name: second\n      env:\n          X: \"y\"\n",
+        value: {
+          steps: [
+            { name: "first" },
+            { name: "second", env: { X: "y" } },
+          ],
+        },
+      },
+    ];
+    for (const { input, expected, value } of cases) {
+      const { ws, result } = applyTo(
+        [file("/config.yaml", input)],
+        "/config.yaml",
+        [
+          {
+            op: "add",
+            path: "/steps/-",
+            value: { name: "second", env: { X: "y" } },
+          },
+        ],
+      );
+      expect(result.severity).toBe("applied");
+      expect(ws.get("/config.yaml")?.content).toBe(expected);
+      const parsed = parseDocument(expected, { prettyErrors: false });
+      expect(parsed.errors).toHaveLength(0);
+      expect(parsed.toJS()).toEqual(value);
+    }
+
+    const compact = "matrix:\n\t# keep\n  - - a\n    - b\n";
+    const added = applyTo([file("/compact.yaml", compact)], "/compact.yaml", [
+      {
+        op: "add",
+        path: "/matrix/0/0",
+        value: { name: "x", env: { X: "y" } },
+      },
+    ]);
+    expect(added.result.severity).toBe("applied");
+    const compactOutput = added.ws.get("/compact.yaml")?.content ?? "";
+    expect(compactOutput).toBe(
+      "matrix:\n\t# keep\n  - - name: x\n      env:\n        X: \"y\"\n    - a\n    - b\n",
+    );
+    const parsedCompact = parseDocument(compactOutput, { prettyErrors: false });
+    expect(parsedCompact.errors).toHaveLength(0);
+    expect(parsedCompact.toJS()).toEqual({
+      matrix: [[{ name: "x", env: { X: "y" } }, "a", "b"]],
+    });
   });
 
   it("supports flow YAML collections", () => {
