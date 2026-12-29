@@ -2,6 +2,7 @@ import addLicense from "./examples/add-license.yml";
 import applyPatch from "./examples/apply-patch.yml";
 import addReadmeCredits from "./examples/add-readme-credits.yml";
 import deleteVsDirectory from "./examples/delete-vs-directory.yml";
+import jsonPatch from "./examples/json-patch.yml";
 import renameConfig from "./examples/rename-config.yml";
 import updateAgentPool from "./examples/update-agent-pool.yml";
 import updateConfigGlob from "./examples/update-config-glob.yml";
@@ -22,6 +23,7 @@ export interface DefinitionExample {
 export const EXAMPLES: DefinitionExample[] = [
   { id: "add-license", label: "Add LICENSE where missing", yaml: addLicense },
   { id: "apply-patch", label: "Update agent pool with a Git patch", yaml: applyPatch },
+  { id: "json-patch", label: "Update config with JSON patches", yaml: jsonPatch },
   { id: "rename-config", label: "Rename settings.json", yaml: renameConfig },
   { id: "update-agent-pool", label: "Update agent pool in azure-pipelines.yml", yaml: updateAgentPool },
   { id: "delete-vs-directory", label: "Delete .vs directory", yaml: deleteVsDirectory },

@@ -46,7 +46,7 @@ describe("appendOperation", () => {
     expect(appendOperation("name: [unclosed", "add")).toBeNull();
   });
 
-  it.each(["add", "addContent", "applyPatch", "delete", "rename", "replace"] as const)(
+  it.each(["add", "addContent", "applyPatch", "delete", "jsonPatch", "rename", "replace"] as const)(
     "appends a %s operation that validates",
     (kind) => {
       const next = appendOperation(BLANK_DEFINITION, kind);

@@ -6,7 +6,16 @@
  */
 
 /** Discriminator for the supported bulk operations. */
-export type OperationKind = "add" | "addContent" | "applyPatch" | "delete" | "rename" | "replace";
+export type OperationKind = "add" | "addContent" | "applyPatch" | "delete" | "jsonPatch" | "rename" | "replace";
+
+/** A single RFC 6902 JSON Patch operation. */
+export type JsonPatchOp = "add" | "remove" | "replace" | "move" | "copy" | "test";
+
+/** How the target documents of a `jsonPatch` operation are parsed. */
+export type JsonPatchFormat = "auto" | "json" | "yaml";
+
+/** What to do when a `jsonPatch` target is missing or an operation does not match. */
+export type JsonPatchNoMatchBehavior = "error" | "skip";
 
 /** What to do when an operation's target file does not exist. */
 export type MissingFileBehavior = "error" | "skip" | "createIfMissing";
@@ -61,6 +70,33 @@ export interface ApplyPatchOperation {
   allowPartial: boolean;
 }
 
+/** One ordered RFC 6902 operation inside a `jsonPatch` bulk operation. */
+export interface JsonPatchEdit {
+  op: JsonPatchOp;
+  /** RFC 6901 JSON Pointer into the target document. */
+  path: string;
+  /** Source pointer for `move` and `copy`. */
+  from?: string;
+  /** Replacement or inserted value for `add`, `replace` and `test`. */
+  value?: unknown;
+}
+
+export interface JsonPatchOperation {
+  kind: "jsonPatch";
+  /** Exact repository path, or `null` when `pathPattern` selects the files. */
+  path: string | null;
+  /** Glob-style path pattern selecting every file the operation acts on. */
+  pathPattern?: string | null;
+  format: JsonPatchFormat;
+  /** Zero-based YAML document index; `null` requires a single-document file. */
+  documentIndex: number | null;
+  patches: JsonPatchEdit[];
+  /** How missing files, missing paths and failed `test` operations are handled. */
+  onNoMatch: JsonPatchNoMatchBehavior;
+  /** Only meaningful when `pathPattern` is set: what to do when it matches no file. */
+  patternNoMatch?: PatternMatchBehavior;
+}
+
 export interface DeleteOperation {
   kind: "delete";
   /** Exact repository path, or `null` when `pathPattern` selects the files. */
@@ -108,6 +144,7 @@ export type BulkOperation =
   | AddContentOperation
   | ApplyPatchOperation
   | DeleteOperation
+  | JsonPatchOperation
   | RenameOperation
   | ReplaceOperation;
 

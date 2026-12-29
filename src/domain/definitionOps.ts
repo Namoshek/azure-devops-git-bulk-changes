@@ -42,6 +42,17 @@ const TEMPLATES: Record<OperationKind, Record<string, unknown>> = {
       allowPartial: false,
     },
   },
+  jsonPatch: {
+    jsonPatch: {
+      path: "/config/settings.json",
+      onNoMatch: "skip",
+      patches: [
+        { op: "replace", path: "/version", value: "2.0.0" },
+        { op: "add", path: "/features/newFeature", value: true },
+        { op: "remove", path: "/legacySetting" },
+      ],
+    },
+  },
   delete: { delete: { path: "/obsolete.txt", recursive: false, onFileMissing: "skip" } },
   rename: { rename: { from: "/settings.json", to: "/config.json", recursive: false, onFileMissing: "skip" } },
   replace: {

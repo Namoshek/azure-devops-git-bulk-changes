@@ -38,6 +38,23 @@ describe("built-in examples", () => {
     );
   });
 
+  it("applies JSON patches to YAML and JSON configuration files", () => {
+    const result = parseExample("json-patch");
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.definition.operations).toHaveLength(2);
+      expect(result.definition.operations[0]).toMatchObject({
+        kind: "jsonPatch",
+        path: "/deploy/base/deployment.yaml",
+        onNoMatch: "skip",
+      });
+      expect(result.definition.operations[1]).toMatchObject({
+        kind: "jsonPatch",
+        pathPattern: "/config/**/*.json",
+      });
+    }
+  });
+
   it("carries no explanatory comments, since schema hover provides the metadata", () => {
     for (const example of EXAMPLES) {
       expect(example.yaml).not.toMatch(/^\s*# (add|change|delete|rename|apply)/m);
