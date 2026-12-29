@@ -4,6 +4,7 @@ import { definitionJsonSchema, parseDefinition } from "../src/domain/schema";
 interface JsonSchemaView {
   $schema?: string;
   additionalProperties?: boolean;
+  allOf?: JsonSchemaView[];
   anyOf?: JsonSchemaView[];
   description?: string;
   enum?: unknown[];
@@ -45,6 +46,21 @@ describe("parseDefinition", () => {
     expect(addContentSchema?.properties?.position?.title).toBe("Insertion point");
     expect(addContentSchema?.properties?.position?.description).toContain("Where the content is inserted");
     expect(addContentSchema?.properties?.onFileMissing?.enum).toEqual(["error", "skip", "createIfMissing"]);
+  });
+
+  it("keeps required operation keys in allOf to avoid duplicate Monaco parent suggestions", () => {
+    const schema = JSON.parse(JSON.stringify(definitionJsonSchema)) as JsonSchemaView & {
+      allOf?: { required?: string[] }[];
+    };
+    const branches = schema.properties?.operations?.items?.anyOf ?? [];
+    expect(branches.length).toBeGreaterThan(0);
+    for (const branch of branches) {
+      expect(branch.required).toBeUndefined();
+      expect(branch.allOf?.some((entry) => Array.isArray(entry.required) && entry.required.length === 1)).toBe(true);
+    }
+    const addBranch = branches.find((branch) => branch.properties?.add);
+    expect(addBranch?.allOf?.[0]?.required).toEqual(["add"]);
+    expect(addBranch?.properties?.add?.properties?.path).toBeDefined();
   });
 
   it("accepts a minimal add definition and applies defaults", () => {

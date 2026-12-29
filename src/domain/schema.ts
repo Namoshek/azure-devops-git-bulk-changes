@@ -1061,12 +1061,28 @@ function refineJsonPatchJsonSchema(schema: JsonSchemaNode): void {
   ];
 }
 
+function moveOperationRequiredIntoAllOf(schema: JsonSchemaNode): void {
+  const operationItems = schema.properties?.operations?.items;
+  const branches = operationItems?.anyOf ?? operationItems?.oneOf ?? [];
+  for (const branch of branches) {
+    if (!Array.isArray(branch.required) || branch.required.length === 0) {
+      continue;
+    }
+    branch.allOf = [
+      ...(branch.allOf ?? []),
+      { required: branch.required },
+    ];
+    delete branch.required;
+  }
+}
+
 export const definitionJsonSchema = z.toJSONSchema(definitionSchema, {
   target: "draft-07",
   io: "input",
 });
 
 refineJsonPatchJsonSchema(definitionJsonSchema as unknown as JsonSchemaNode);
+moveOperationRequiredIntoAllOf(definitionJsonSchema as unknown as JsonSchemaNode);
 
 export type RawDefinition = z.infer<typeof definitionSchema>;
 
